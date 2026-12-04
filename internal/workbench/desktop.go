@@ -666,6 +666,8 @@ func (state *State) pumpDesktop(session *Session) {
 		if !visible {
 			view.haltAI(desktopOutOfSight)
 			view.releaseInput()
+		} else if refresher, ok := view.session.(desktop.Refresher); ok && view.width > 0 && view.height > 0 {
+			_ = refresher.Refresh(desktop.Rect{X: 0, Y: 0, Width: view.width, Height: view.height})
 		}
 	}
 	view.session.Bells() // a bell has no sound to make here
