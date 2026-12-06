@@ -115,6 +115,7 @@ var (
 	hitConnLog                 = tree.ID(connHits, "conn-log")
 	hitConnProgress            = tree.ID(connHits, "conn-progress")
 	hitConnClose               = tree.ID(connHits, "conn-close")
+	hitConnMirror              = tree.ID(connHits, "conn-mirror")
 	hitConnRetry               = tree.ID(connHits, "conn-retry")
 	hitConnForget              = tree.ID(connHits, "conn-forget")
 	hitConnCancelReconnect     = tree.ID(connHits, "conn-cancel-reconnect")
@@ -242,13 +243,18 @@ var (
 	hitSettingsFontSizeReset            = tree.ID(settingsHits, "settings-font-size-reset")
 	hitSettingsFontSizeUp               = tree.ID(settingsHits, "settings-font-size-up")
 	hitSettingsScrollbackMinus          = tree.ID(settingsHits, "settings-scrollback-minus")
+	hitSettingsWorkspacePanesMinus      = tree.ID(settingsHits, "settings-workspace-panes-minus")
+	hitSettingsWorkspacePanesValue      = tree.ID(settingsHits, "settings-workspace-panes-value")
+	hitSettingsWorkspacePanesPlus       = tree.ID(settingsHits, "settings-workspace-panes-plus")
 	hitSettingsScrollbackValue          = tree.ID(settingsHits, "settings-scrollback-value")
+	hitSettingsSSHDefaultPort           = tree.ID(settingsHits, "ssh-default-port")
 	hitSettingsScrollbackPlus           = tree.ID(settingsHits, "settings-scrollback-plus")
 	hitSettingsCursorToggle             = tree.ID(settingsHits, "settings-cursor-blink")
 	hitSettingsAppearanceFollowTerminal = tree.ID(settingsHits, "appearance-follow-terminal")
 	hitSettingsCursorProgram            = tree.ID(settingsHits, "settings-cursor-program")
 	hitSettingsCopyOnSelect             = tree.ID(settingsHits, "settings-copy-on-select")
 	hitSettingsWordSeparators           = tree.ID(settingsHits, "settings-word-separators")
+	hitSettingsContainerBash            = tree.ID(settingsHits, "container-prefer-bash")
 	hitSettingsRightClickPaste          = tree.ID(settingsHits, "settings-right-click-paste")
 	hitSettingsInputClick               = tree.ID(settingsHits, "settings-input-click")
 	hitSettingsLigatures                = tree.ID(settingsHits, "settings-ligatures")
@@ -408,10 +414,16 @@ var (
 
 const ()
 
-// TitlebarHeight is the height of the window bar the workbench paints under the
-// traffic lights. The window gives it to the platform as the custom titlebar
-// strip, so the lights are centered in it and dragging it moves the window.
+// TitlebarHeight is the height of the main window's bar: the strip the
+// workbench paints under the traffic lights, with room for its tabs. The window
+// gives it to the platform as the custom titlebar strip, so the lights are
+// centered in it and dragging it moves the window.
 const TitlebarHeight = float32(36)
+
+// standaloneTitlebarHeight is the strip of a detached content window (a file
+// transfer, editor, tools or note window). It follows the platform's own title
+// strip instead of the main window's taller tab bar.
+const standaloneTitlebarHeight = float32(28)
 
 const (
 	windowBarHeight = TitlebarHeight
@@ -569,7 +581,9 @@ type State struct {
 	// terminals and leaves out every page, panel and tool of host management
 	// (see terminal_only.go). It covers the other preferences without changing
 	// them, so turning it off brings the window back as it was.
-	terminalOnly bool
+	terminalOnly     bool
+	appNavigation    appNavigationState
+	rdpFloatingHosts bool
 	// elevated is set for the window of an elevated copy of the program, and
 	// elevatedShell is the shell its first terminal still has to start (elevated.go).
 	elevated           bool
@@ -661,8 +675,9 @@ type State struct {
 	hostActionIDs      []uint32
 	hostGroups         []hostGroup
 	hostSide           hostCatalogSide
-	systemUserHint     systemUserHintCache
+	hostLoginHint      hostDefaultUserHintCache
 	hostsPanel         hostsPanel
+	adbMirroring       map[string]bool
 	// panelDocks is the edge each side panel is docked to (dock_plan.go), and
 	// dockDragPanel is 1 plus the panel whose divider the pointer holds.
 	panelDocks    [sidePanelCount]panelDock
@@ -707,6 +722,8 @@ type State struct {
 	hostView        hostViewMode
 	hostOrder       hostOrderMode
 	hostOrderMenu   bool
+	hostFields      hostListFields
+	hostFieldsMenu  bool
 	hostOrderButton gfx.Rect
 	hostSort        hostSortState
 	bg              backgroundState
@@ -791,10 +808,6 @@ type State struct {
 
 	chrome chromeLayout
 
-	// iconMotions are the rows whose icon is playing the motion of a click, by
-	// hit id; the painter drops each one when its motion is over (icon_motion.go).
-	iconMotions map[gfx.ID]iconMotionRun
-
 	// area: AI panel
 
 	// search is the box beside Connect: typing narrows the host list, and
@@ -831,6 +844,8 @@ type State struct {
 	menuBarInactive      bool
 	appearance           appearance
 	appearanceMode       appearanceMode
+	applicationTheme     applicationTheme
+	applicationThemeUI   applicationThemeControls
 	cornerStyle          cornerStyle
 	terminalTransparency ui.SliderState
 	// Viva reads the upload preference when it creates each window's renderer.
@@ -887,6 +902,8 @@ type State struct {
 	terminalLineHeight ui.SliderState
 	terminalScrollback int
 	scrollbackEdit     numberStepperEdit
+	workspacePanesEdit numberStepperEdit
+	workspaceMaxPanes  int
 	terminalFindPrefs  terminalFindPreferences
 	findSettingsUI     terminalFindSettingsUI
 	// terminalZoomSaveTimer coalesces a primary+wheel burst into one save once the
@@ -902,6 +919,10 @@ type State struct {
 	// asks for through ConPTY does not cover spaces and backspaced cells.
 	terminalCursorProgram bool
 	connectionReconnect   reconnectPolicy
+	defaultSSHPort        int
+	sshPortEdit           numberStepperEdit
+	defaultSSHUsername    string
+	sshUsernameField      ui.Field
 	closeOnEnd            closeOnEndPolicy
 	restoreConnect        restoreConnectPolicy
 	// What a launch opens once, from the first Wake (see openStartupSessions):
@@ -990,11 +1011,13 @@ type State struct {
 	// text size, refreshed on every paint.
 	sftpColumnDraggedWidths sftpColumnMetrics
 	sftpColumnWidthsChosen  bool
+	sftpColumnDrag          sftpColumnHeaderDrag
 	sftpColumnModifiedText  float32
 	sftpColumnShortText     float32
 	sftpFilesSettings       sftpFilesSettingsCache
 	sftpDownloadDirectory   string
 	sftpDownloadByHostDate  bool
+	terminalReceiveQuiet    bool           // terminal receives skip the offer dialog; needs a default download folder
 	defaultEditor           ExternalEditor // hands remote folders to this computer's editor
 	customEditorPath        string
 	monitorRect             gfx.Rect
@@ -1103,6 +1126,8 @@ type State struct {
 	terminalSchemes [2]string
 	// dirSchemes are the user's own schemes from the data folder, loaded before
 	// the saved state restores the ids that select them.
+	managedSchemes []colorScheme
+	themeEditor    themeEditorState
 	dirSchemes     []colorScheme
 	dirSchemeIndex map[string]int
 	// schemeFilter is the drawer's search box. View state, so it is not kept.
@@ -1129,9 +1154,10 @@ type State struct {
 	pasteImageOff bool
 	// pasteConfirmOff skips the multi-line paste confirmation; see
 	// paste_review.go.
-	pasteConfirmOff    bool
-	pasteLineDelayMS   int
-	pasteLineDelayEdit numberStepperEdit
+	pasteConfirmOff     bool
+	pasteLineDelayMS    int
+	pasteLineDelayEdit  numberStepperEdit
+	containerPreferBash bool
 	// passwordHintOff disables the saved password picker at account prompts.
 	passwordHintOff bool
 	// closeConfirmOff skips the question before closing a session that still runs.
@@ -1193,8 +1219,9 @@ type State struct {
 	snippetVarValues map[string]map[string]string
 	history          historyUI
 	completion       completionUI
-	// broadcast is the tab whose panes type together, or zero.
-	broadcast layoutcore.WorkspaceID
+	// broadcastTabs are the tabs whose panes type together, kept per workspace
+	// so switching tabs preserves a workspace's broadcast state.
+	broadcastTabs map[layoutcore.WorkspaceID]struct{}
 	// broadcastAll sends typing to the panes the user picked, of any tab, or to
 	// every pane while broadcastPanes is nil.
 	broadcastAll bool
@@ -1283,6 +1310,8 @@ type State struct {
 	sudoSFTP                    sudoSFTPDialog
 	passwordInputs              []dialogField
 	passwordQuestions           []sshconn.Question
+	passwordBaseIndex           int // base password field for this round; -1 when none
+	passwordVerificationOnly    bool
 	passwordContextScratch      []string
 	passwordError               string
 	passwordDescription         string
@@ -1360,10 +1389,6 @@ func (state *State) Close() {
 	if state.update.install.cancel != nil {
 		state.update.install.cancel()
 		state.update.install.cancel = nil
-	}
-	if state.completion.cancelUpdate != nil {
-		state.completion.cancelUpdate()
-		state.completion.cancelUpdate = nil
 	}
 	state.closeCompletionWorkers()
 	state.stopUpdateCheck()
@@ -1455,6 +1480,7 @@ func New(options Options) *State {
 		viewport:           gfx.Size{Width: 1400, Height: 900},
 		terminalFontSize:   termFontSize,
 		terminalScrollback: scrollbackLines,
+		workspaceMaxPanes:  layoutcore.DefaultMaxPanes,
 		pasteLineDelayMS:   defaultPasteLineDelayMS,
 		terminalLineHeight: ui.SliderState{Value: terminalLineHeightDefault},
 		terminalFindPrefs:  defaultTerminalFindPreferences,
@@ -1465,6 +1491,7 @@ func New(options Options) *State {
 		// The defaults a fresh window starts from, before the saved state is
 		// read: the same ones a state file that says nothing gets.
 		hostCatalog:           hostCatalog{systemUser: systemLogin(), connectionTimeout: 10 * time.Second, connectionKeepAlive: defaultConnectionKeepAlive},
+		defaultSSHPort:        defaultPort,
 		sftpParallel:          DefaultSFTPParallel,
 		sftpShowHidden:        true,
 		filePreviewMB:         defaultFilePreviewMB,
@@ -1523,6 +1550,7 @@ func New(options Options) *State {
 	if state.options.Group != nil {
 		state.options.Group.join(state)
 	}
+	state.removeLegacyInstalledCatalog()
 	return state
 }
 
@@ -1624,6 +1652,8 @@ func (state *State) resolveAppearance() appearance {
 		return appearanceLight
 	case appearancePinnedDark:
 		return appearanceDark
+	case appearanceCustom:
+		return state.applicationTheme.colorAppearance()
 	}
 	if state.options.SystemAppearance() == app.AppearanceLight {
 		return appearanceLight
@@ -1635,13 +1665,16 @@ func (state *State) resolveAppearance() appearance {
 // system again, and reports whether anything changed.
 func (state *State) chooseAppearanceMode(mode appearanceMode) bool {
 	changed := state.appearanceMode != mode
-	state.appearanceMode = mode
-	state.syncNativeAppearance() // before the system is read: a pin hides it
-	if look := state.resolveAppearance(); look != state.appearance {
-		state.setAppearance(look)
-		changed = true
+	if mode == appearanceCustom && len(state.applicationTheme.BaseColors) == 0 {
+		state.seedApplicationThemeFromTerminal()
 	}
-	return changed
+	state.appearanceMode = mode
+	state.applicationThemeUI.opacity.Value = float32(state.applicationOpacity())
+	state.syncNativeAppearance() // before the system is read: a pin hides it
+	look := state.resolveAppearance()
+	lookChanged := look != state.appearance
+	state.setAppearance(look)
+	return changed || lookChanged
 }
 
 // syncNativeAppearance has what the system draws around the window (its buttons,
@@ -1653,6 +1686,12 @@ func (state *State) syncNativeAppearance() {
 		state.options.SetNativeAppearance(app.AppearanceLight)
 	case appearancePinnedDark:
 		state.options.SetNativeAppearance(app.AppearanceDark)
+	case appearanceCustom:
+		if state.resolveAppearance() == appearanceLight {
+			state.options.SetNativeAppearance(app.AppearanceLight)
+		} else {
+			state.options.SetNativeAppearance(app.AppearanceDark)
+		}
 	default:
 		state.options.SetNativeAppearance(app.AppearanceUnknown)
 	}
@@ -1679,7 +1718,7 @@ func (state *State) setAppearance(appearance appearance) {
 		state.schemePreview.sawHover = false
 	}
 	state.appearance = appearance
-	state.pal = appearance.palette()
+	state.pal = state.resolveApplicationPalette(appearance)
 	state.theme = state.pal.theme()
 	state.rebuildTerminalLook()
 	state.invalidateRemoteToolsWindows()
@@ -1800,7 +1839,10 @@ func (state *State) EditorFor(hit gfx.ID) *text.Editor {
 		if hit == hitDialogLoginPassword && state.editor.loginPasswordShown() {
 			return &state.editor.loginPassword
 		}
-		if hit == hitDialogOTP && state.editor.protocol == protocolSSH {
+		if hit == hitDialogLoginPrompt && state.editor.loginPromptShown() {
+			return &state.editor.loginPrompt
+		}
+		if hit == hitDialogOTP && state.editor.protocol.supportsPasswordTOTP() {
 			return &state.editor.otp
 		}
 		if state.editor.protocol == protocolWSL {
@@ -2042,8 +2084,11 @@ func (state *State) click(id gfx.ID, feedback bool) {
 	if state.scrollbackEdit.editing && id != hitSettingsScrollbackValue && id != hitSettingsScrollbackMinus && id != hitSettingsScrollbackPlus {
 		state.commitScrollbackEdit()
 	}
-	if feedback {
-		state.pressIconMotion(id)
+	if state.workspacePanesEdit.editing && id != hitSettingsWorkspacePanesValue && id != hitSettingsWorkspacePanesMinus && id != hitSettingsWorkspacePanesPlus {
+		state.commitWorkspacePanesEdit()
+	}
+	if state.sshPortEdit.editing && id != hitSettingsSSHDefaultPort {
+		state.commitSSHPortEdit()
 	}
 	if state.clickDashboard(id) {
 		return
@@ -2222,6 +2267,9 @@ func (state *State) click(id gfx.ID, feedback bool) {
 	case modalFontPicker:
 		state.clickFontPicker(id)
 		return
+	case modalThemeEditor:
+		state.clickThemeEditor(id)
+		return
 	case modalIconColorPicker:
 		state.clickIconColorPicker(id)
 		return
@@ -2301,7 +2349,7 @@ func (state *State) click(id gfx.ID, feedback bool) {
 		state.clickCopyCredentialConfirmDialog(id)
 		return
 	}
-	if state.clickHostOrder(id) || state.clickHostsPanel(id) || state.clickToolbarDockMenu(id) || state.clickWorkspaceTemplateManagement(id) ||
+	if state.clickHostOrder(id) || state.clickHostFields(id) || state.clickHostsPanel(id) || state.clickToolbarDockMenu(id) || state.clickWorkspaceTemplateManagement(id) ||
 		state.clickHostGroupActions(id) || state.clickTabMenu(id) {
 		return
 	}
@@ -2427,6 +2475,8 @@ func (state *State) click(id gfx.ID, feedback bool) {
 	case state.devClick(id):
 		// The development-only component gallery handled it; a release build has
 		// no such page, so this is never its click.
+	case id == hitAppNavigation:
+		state.toggleAppNavigation()
 	case id == hitSettings || id == hitWindowSettings:
 		state.openSettings()
 	case id == hitShortcutClearAll:
@@ -2479,10 +2529,6 @@ func (state *State) click(id gfx.ID, feedback bool) {
 	case id == hitSettingsCompletionTab:
 		state.history.tabCycle = !state.history.tabCycle
 		state.save()
-	case id == hitCompletionUpdate:
-		state.updateCompletions()
-	case id == hitCompletionUpdateDirectRetry:
-		state.updateCompletionsDirect()
 	case id == hitSettingsHistoryClear:
 		state.askClearHistory()
 	case id == hitPanePrevious:
@@ -2549,6 +2595,8 @@ func (state *State) click(id gfx.ID, feedback bool) {
 		state.clickForwards(id)
 	case tree.Within(id.Scope(), keysHits):
 		state.clickKeys(id)
+	case id == hitADBMirror:
+		state.clickADBMirror()
 	case tree.Within(id.Scope(), sftpHits):
 		// While a file-manager tab is in front it is the only sftp view painted,
 		// so its overlays' window-named rows go to its window; otherwise the
@@ -2660,10 +2708,14 @@ func (state *State) closeSession(id uint32) {
 	if workspaceID, paneID, ok := state.deck.PaneForSession(layoutcore.SessionID(id)); ok {
 		_, _ = state.deck.ClosePane(workspaceID, paneID)
 		// The last pane of a tab takes the tab with it.
-		if len(state.deck.Panes(workspaceID, nil)) == 0 {
+		remaining := len(state.deck.Panes(workspaceID, nil))
+		if remaining == 0 {
 			_, _ = state.deck.RemoveWorkspace(workspaceID, nil)
 			delete(state.temporaryWorkspaceLayouts, workspaceID)
 			delete(state.managedWorkspaceLayouts, workspaceID)
+			state.clearWorkspaceBroadcast(workspaceID)
+		} else if remaining < 2 {
+			state.setTabBroadcast(workspaceID, false)
 		}
 	}
 	// Delete rather than truncating an append: the vacated slot must not keep
@@ -2835,6 +2887,7 @@ func (state *State) clickHostDialog(id gfx.ID) {
 // openHostDialog resets the form and shows the modal.
 func (state *State) openHostDialog() {
 	state.cancelHostTest()
+	state.editor.newSSHPort = state.defaultSSHPort
 	state.editor.reset()
 	state.editor.agentAccess = state.effectiveAgentHostMode() == agentHostModeAll
 	state.hostDialogMode = hostDialogAdd
@@ -2963,6 +3016,9 @@ func (state *State) connectParsedInScope(parsed connection, allowed func(Host) b
 		}
 		chosen := host
 		chosen.linkPassword = parsed.password
+		if parsed.interactiveOnly {
+			chosen.InteractiveOnly = true
+		}
 		state.selectedHostID = chosen.ID
 		state.openParsedHost(chosen, parsed.files)
 		return true
@@ -2998,6 +3054,7 @@ func (state *State) connectParsedInScope(parsed connection, allowed func(Host) b
 	adhoc := Host{
 		Label: parsed.host, Address: parsed.host, User: parsed.user, Port: parsed.port,
 		Protocol: parsed.protocol, ViaSSH: parsed.viaSSH, linkPassword: parsed.password,
+		InteractiveOnly: parsed.interactiveOnly,
 	}
 	adhoc.finish()
 	adhoc.Label = adhoc.target
@@ -3242,6 +3299,12 @@ func (state *State) Pointer(event gfx.PointerEvent) (outcome gfx.EventResult) {
 	if result, handled := state.stepperPointer(event, settingsTerminal, hitSettingsScrollbackValue, state.beginScrollbackEdit); handled {
 		return result
 	}
+	if result, handled := state.stepperPointer(event, settingsGeneral, hitSettingsWorkspacePanesValue, state.beginWorkspacePanesEdit); handled {
+		return result
+	}
+	if result, handled := state.stepperPointer(event, settingsConnection, hitSettingsSSHDefaultPort, state.beginSSHPortEdit); handled {
+		return result
+	}
 	if state.modal == modalNone {
 		if result, handled := state.sftpTabPointer(event); handled {
 			return result
@@ -3324,6 +3387,9 @@ func (state *State) Pointer(event gfx.PointerEvent) (outcome gfx.EventResult) {
 }
 
 func (state *State) pointer(event gfx.PointerEvent) gfx.EventResult {
+	if result, handled := state.dashboardSimpleColumnPointer(event); handled {
+		return result
+	}
 	if state.modal == modalNone && state.activeSection == sectionSnippets && event.Kind == gfx.PointerDown {
 		state.snippets.inline.abandonOther(event.Target)
 	}
@@ -3896,6 +3962,21 @@ func (state *State) key(event gfx.KeyEvent) gfx.EventResult {
 }
 
 func (state *State) openHostSession(host Host) *Session {
+	// A serial device is one console, not one connection per tab: two sessions
+	// on it each read part of what the device sends, so the tab in front can sit
+	// blank while an older, hidden one takes the output. Opening the host again
+	// returns to the tab already on the device; an explicit new tab or another
+	// program is then refused by the port itself.
+	if host.Protocol == protocolSerial && state.pendingPane == 0 {
+		if existing := state.sessionOnSerialDevice(host.Address); existing != nil {
+			if state.ActivatePane(existing.ID) {
+				state.pendingFocus = state.activeTerminalFocusHit()
+				state.status = state.messages.StatusReused + existing.Title
+				state.save()
+				return existing
+			}
+		}
+	}
 	address := state.sessionAddress(host)
 	// "All hosts" on an empty pane leaves a target for the next connection.
 	if !state.startupReuse || state.pendingPane != 0 {
@@ -3957,12 +4038,8 @@ func (state *State) openHostSession(host Host) *Session {
 			existing = session
 		}
 	}
-	previous := state.deck.ActiveWorkspace()
 	if existing == nil || !state.ActivatePane(existing.ID) {
 		return state.createHostSession(host, address)
-	}
-	if state.deck.ActiveWorkspace() != previous {
-		state.clearTabBroadcast()
 	}
 	if state.canReconnect(existing) {
 		state.startConnection(existing, host)
@@ -3973,6 +4050,28 @@ func (state *State) openHostSession(host Host) *Session {
 	state.pendingFocus = state.activeTerminalFocusHit()
 	state.save()
 	return existing
+}
+
+// sessionOnSerialDevice is the session that already holds device, whether it is
+// still dialing or connected. A line is one console: a second session on it
+// would read part of what the device sends, so the first tab would go silent
+// while an older, hidden one took the bytes. A session that ended or failed no
+// longer holds the line and does not count.
+func (state *State) sessionOnSerialDevice(device string) *Session {
+	for index := range state.sessions {
+		session := &state.sessions[index]
+		if session.containerCommand != "" || session.host.Protocol != protocolSerial || session.Address != device {
+			continue
+		}
+		if session.disconnected || session.term == nil || session.term.ended {
+			continue
+		}
+		if session.phase == sshconn.PhaseFailed || session.phase == sshconn.PhaseClosed {
+			continue
+		}
+		return session
+	}
+	return nil
 }
 
 // newHostSession always opens a separate session for explicit new-tab actions.

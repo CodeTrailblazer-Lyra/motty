@@ -48,6 +48,7 @@ HTTP 端口默认留空自动选择；启用后 Motty 会记住实际使用的�
 | `list_sessions` | 列出已打开的会话。 |
 | `terminal_read` | 读取终端内容。 |
 | `terminal_exec`、`terminal_exec_many` | 在终端里执行命令。 |
+| `terminal_send` | 不等待提示符，直接向终端发送原始输入：单独的回车、Ctrl-C 或某个按键（仅桌面 HTTP MCP）。 |
 | `terminal_start`、`terminal_poll`、`terminal_stop` | 启动不等待的终端长任务、按偏移读取新增输出、停止任务（仅桌面 HTTP MCP）。 |
 | `tool_output_read` | 分页读取桌面 HTTP MCP 中 `terminal_exec` 被截短的结果，不会重跑命令。 |
 | `sftp_list`、`sftp_read` | 列出并读取远程文件。 |
@@ -113,6 +114,17 @@ MCP 会话（`Mcp-Session-Id`），其他会话读取或停止会得到“job no
 已结束的任务保留 10 分钟。MCP 客户端断开不会终止命令，但新会话无法再取得原
 任务句柄，需要在终端里查看或用 Ctrl-C 结束。Motty 不会自动重放命令。
 
+### 串口与 Telnet 设备控制台
+
+串口和 Telnet 控制台没有可等待的 shell 标记：`terminal_exec` 按原样输入一整行，
+设备的提示符返回时结束。设备在提示符之后异步打印的内核日志不会遮住这个提示符；
+重启进入 initramfs、主机名改变后完全不同的新提示符，也会在屏幕静止片刻后结束
+命令。
+
+U-Boot、登录提示或其他交互提问没有可以等待的提示符，这时用 `terminal_send`
+直接发送原始输入：单独一个回车（`enter`）、Ctrl-C（`data: "\u0003"`）或提示符
+需要的其他按键。它按原样写入字节并立刻返回，审批方式与命令相同。
+
 ## 只支持 stdio 的客户端
 
 `motty mcp-bridge` 把 MCP 通过 stdio 转发给正在运行的应用：
@@ -138,6 +150,20 @@ claude mcp add motty-hosts -- /path/to/motty mcp-serve
 它使用你对代理开放的已保存主机，并用自己的连接。主机默认对代理关闭：在主机设置的
 **高级**里打开 **允许 MCP 代理使用此主机**。这个选择只保存在本机，从其他设备同步来的
 主机默认是关闭的。
+
+要限制某个项目可用的主机，可在该客户端的 `mcp-serve` 启动参数中加入
+`--host`，选择多台时重复传入。
+
+```json
+["mcp-serve", "--data-dir", "/path/to/motty-data", "--host", "staging", "--host", "ops@db.example.com:2222"]
+```
+
+每个值可以是已保存的主机 ID（如 `host_abc`）、主机名称、地址或完整的
+`user@地址:端口`（IPv6 用 `user@[IPv6]:端口`），且必须唯一匹配一台已对代理开放的
+SSH 主机。传入空值、找不到匹配项或匹配多台时，服务会停止启动。重名或同地址的主机可用
+ID 区分。服务启动时会记住所选主机的 ID。在 Motty 撤销某台主机的授权后，客户端从下次
+调用起就不能再使用它。后来开放的其他主机或改成同名的主机不会自动加入。只有一台主机
+可用时，工具调用可以省略 `session`。未传 `--host` 时，客户端可使用全部已对代理开放的 SSH 主机。
 
 | | |
 | --- | --- |

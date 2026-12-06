@@ -60,6 +60,7 @@ const (
 	SystemAlibabaCloudLinux = systemid.AlibabaCloudLinux
 	SystemESXi              = systemid.ESXi
 	SystemAIX               = systemid.AIX
+	SystemDevuan            = systemid.Devuan
 )
 
 // ParseRemoteSystem restores a persisted system.
@@ -120,6 +121,77 @@ func deviceBanner(banner string) bool {
 	}
 	for _, name := range deviceSoftware {
 		if strings.EqualFold(software, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// singleChannelSoftware names bastion SSH servers known to tear down the active
+// interactive shell when a second session channel is opened on the same TCP
+// connection.
+var singleChannelSoftware = [...]string{"bhostssh", "term-sshd", "cloudbility", "cloudlinker"}
+
+// gatewaySoftware names SSH bastion/proxy implementations that multiplex
+// channels (such as JumpServer KoKo and Teleport) and may accept an exec
+// channel only to print an interactive menu or stall waiting for user input.
+var gatewaySoftware = [...]string{"jumpserver", "koko", "teleport", "warpgate", "sshportal", "bastion"}
+
+func bannerSoftwareVersion(banner string) (string, bool) {
+	_, software, ok := strings.Cut(strings.TrimPrefix(strings.TrimSpace(banner), "SSH-"), "-")
+	if !ok {
+		return "", false
+	}
+	if cut := strings.IndexByte(software, ' '); cut >= 0 {
+		software = software[:cut]
+	}
+	return software, software != ""
+}
+
+func hasSoftwareToken(software, token string) bool {
+	if strings.EqualFold(software, token) {
+		return true
+	}
+	if len(software) > len(token) && strings.EqualFold(software[:len(token)], token) {
+		sep := software[len(token)]
+		return sep == '-' || sep == '_' || sep == '.'
+	}
+	return false
+}
+
+func singleChannelBanner(banner string) bool {
+	software, ok := bannerSoftwareVersion(banner)
+	if !ok {
+		return false
+	}
+	for _, token := range singleChannelSoftware {
+		if hasSoftwareToken(software, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// InteractiveOnlyBanner reports whether the server's identification string
+// names a network device CLI or a single-channel bastion that cannot safely
+// accept auxiliary exec channels beside the interactive shell.
+func InteractiveOnlyBanner(banner string) bool {
+	return deviceBanner(banner) || singleChannelBanner(banner)
+}
+
+// GatewayBanner reports whether the server's identification string names an SSH
+// bastion or access proxy (including Go's default SSH-2.0-Go banner used by
+// JumpServer KoKo) rather than a host OS SSH daemon.
+func GatewayBanner(banner string) bool {
+	software, ok := bannerSoftwareVersion(banner)
+	if !ok {
+		return false
+	}
+	if strings.EqualFold(software, "go") {
+		return true
+	}
+	for _, token := range gatewaySoftware {
+		if hasSoftwareToken(software, token) {
 			return true
 		}
 	}
