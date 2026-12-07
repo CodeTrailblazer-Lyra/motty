@@ -27,6 +27,7 @@ import (
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/keymap"
 	"github.com/vivaui/viva/text"
 	"github.com/vivaui/viva/ui"
 )
@@ -139,6 +140,7 @@ var (
 	hitClipboardAlways         = tree.ID(shellHits, "clipboard-always")
 	hitShortcutReset           = tree.ID(shellHits, "shortcut-reset")
 	hitShortcutPriority        = tree.ID(settingsHits, "terminal-shortcut-priority")
+	hitShortcutGlobalToggle    = tree.ID(settingsHits, "shortcut-global-toggle")
 	hitShortcutClearAll        = tree.ID(shellHits, "shortcut-clear-all")
 	hitShortcutCaptureDismiss  = tree.ID(shellHits, "shortcut-capture-dismiss")
 	hitShortcutCaptureClose    = tree.ID(shellHits, "shortcut-capture-close")
@@ -355,6 +357,9 @@ var (
 	hitSFTPDialogSubmit    = tree.ID(sftpHits, "sftp-dialog-submit")
 	hitSFTPDialogReplace   = tree.ID(sftpHits, "sftp-dialog-replace")
 	hitSFTPDialogField     = tree.ID(sftpHits, "sftp-dialog-field")
+	hitSFTPFolderBrowse    = tree.ID(sftpHits, "sftp-folder-browse")
+	hitSFTPPickerUp        = tree.ID(sftpHits, "sftp-picker-up")
+	hitSFTPPickerCrumbs    = tree.Sub(sftpHits, tree.Name("sftp-picker-crumb")) // + the ancestor index
 	hitSFTPEditor          = tree.ID(sftpHits, "sftp-editor")
 	hitSFTPBreadcrumbList  = tree.Sub(sftpHits, tree.Name("sftp-breadcrumb"))
 	hitSFTPEntryList       = tree.Sub(sftpHits, tree.Name("sftp-entry"))
@@ -992,6 +997,7 @@ type State struct {
 	// default, while this computer's own pane hides them.
 	sftpShowHidden      bool
 	sftpLocalShowHidden bool
+	sftpDefaultSort     int
 	sftpWindowOrder     sftpWindowOrder
 	sftpOpenMode        sftpOpenMode
 
@@ -1111,6 +1117,12 @@ type State struct {
 	shortcuts                shortcutMap
 	shortcutCapture          shortcutAction
 	shortcutError            string
+	globalToggleShortcut     keymap.Chord
+	globalToggleText         string
+	globalToggleErr          error
+	globalToggleError        string
+	globalShortcutCapture    bool
+	globalShortcutSuspended  bool
 	reconnectWaiters         int
 	pal                      *palette
 	uiPal                    palette
@@ -1363,6 +1375,7 @@ func (state *State) Close() {
 	if state.cancelLockAction != nil {
 		state.cancelLockAction()
 	}
+	state.resumeSuspendedGlobalShortcut()
 	state.cancelProfileSync()
 	state.keepAwakeForDesktop(false)
 	state.flushNoteDraft()
@@ -1500,6 +1513,8 @@ func New(options Options) *State {
 		terminalClipboard:     defaultTerminalClipboard,
 		terminalIntense:       defaultTerminalIntense,
 		shortcuts:             defaultShortcuts(),
+		globalToggleShortcut:  defaultGlobalToggleShortcut(),
+		globalToggleText:      chordLabel(defaultGlobalToggleShortcut()),
 		terminalSchemes:       [2]string{defaultSchemeID, defaultSchemeID},
 		localProxyPort:        defaultLocalProxyPort,
 		lookupSystemProxy:     systemproxy.Lookup,
@@ -2481,14 +2496,18 @@ func (state *State) click(id gfx.ID, feedback bool) {
 		state.openSettings()
 	case id == hitShortcutClearAll:
 		state.shortcuts.unbindAll()
+		state.unbindGlobalToggleShortcut()
 		state.save()
 	case id == hitSettingsRestoreDefaults:
 		state.confirmRestoreSettingsDefaults()
 	case id == hitShortcutReset:
 		state.shortcuts = defaultShortcuts()
 		state.terminalShortcutPriority = false
+		state.resetGlobalToggleShortcut()
 		state.dropSnippetChordsTaken()
 		state.save()
+	case id == hitShortcutGlobalToggle:
+		state.openGlobalShortcutCapture()
 	case id == hitShortcutPriority:
 		state.terminalShortcutPriority = !state.terminalShortcutPriority
 		state.save()

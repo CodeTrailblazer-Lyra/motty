@@ -2,6 +2,7 @@ package sftpclient
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -23,9 +24,10 @@ import (
 )
 
 const (
-	maxQueuedRequests = 32
-	maxTransferItems  = 100_000
-	maxTransferDepth  = 128
+	maxQueuedRequests  = 32
+	maxTransferItems   = 100_000
+	maxTransferDepth   = 128
+	remoteScanParallel = 4
 )
 
 var (
@@ -180,10 +182,11 @@ var transferQueueOrder atomic.Uint64
 
 // Entry is one remote directory item prepared for presentation.
 type Entry struct {
-	Name    string
-	Size    int64
-	Mode    os.FileMode
-	ModTime time.Time
+	Name        string
+	Size        int64
+	Mode        os.FileMode
+	CreatedTime time.Time
+	ModTime     time.Time
 	// UID and GID are the numeric owner and group when the server sent them
 	// (HasOwner); Owner and Group are their names when the server's account
 	// files had them.
@@ -3247,14 +3250,20 @@ func (worker *Worker) uploadStreamWithOptions(client transferRemote, openSource 
 	defer func() { err = errors.Join(err, source.Close()) }()
 	// Only a resume keeps what a partial already holds. Every other upload
 	// starts from an empty file, which O_TRUNC gives in the open request itself
-	// instead of a separate truncate round trip per file.
-	flags := os.O_RDWR | os.O_CREATE
-	if policy != ExistingResume || !partialExists {
+	// instead of a separate truncate round trip per file. The partial is opened
+	// write-only, as OpenSSH's sftp opens a put, unless a resume must read its
+	// prefix back to compare it with the source: audit gateways in front of a
+	// host can refuse a read-write open with a bare SSH_FX_FAILURE.
+	resuming := policy == ExistingResume && partialExists
+	flags := os.O_WRONLY | os.O_CREATE
+	if !resuming {
 		flags |= os.O_TRUNC
+	} else if trusted <= 0 || trusted > partialInfo.Size() {
+		flags = os.O_RDWR | os.O_CREATE
 	}
 	destination, releaseHandle, err := worker.openRemoteTransferFile(client, partial, flags, opts.stop, generation, transferID, opts.onBackoff)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nameFailedRequest("open", err)
 	}
 	defer func() { releaseHandle(false) }()
 	closed := false
@@ -3295,7 +3304,7 @@ func (worker *Worker) uploadStreamWithOptions(client transferRemote, openSource 
 		}
 		err = errors.Join(err, cleanup())
 	}()
-	if policy == ExistingResume && partialExists {
+	if resuming {
 		if partialInfo.Size() > sourceInfo.Size() {
 			return 0, 0, fmt.Errorf("%w: %s", ErrResumeMismatch, partial)
 		}
@@ -3342,6 +3351,7 @@ func (worker *Worker) uploadStreamWithOptions(client transferRemote, openSource 
 	newBytes, err := worker.uploadCopyTo(destination, source, generation, transferID, resumed, sink)
 	written = resumed + newBytes
 	if err != nil {
+		err = nameFailedRequest("write", err)
 		if errors.Is(err, errUploadAbandoned) {
 			return written, resumed, err
 		}
@@ -3478,7 +3488,7 @@ func (worker *Worker) remoteCopy(destination Remote, next request, generation ui
 	var totalBytes int64
 	var totalFiles, totalItems int
 	for _, root := range next.copySources {
-		items, size, err := scanRemote(remoteSource, root, next.recursive)
+		items, size, err := worker.scanRemote(remoteSource, root, next.recursive, generation, next.id, false)
 		if err != nil {
 			return 0, 0, 0, err
 		}
@@ -3684,6 +3694,18 @@ func (worker *Worker) finalizeUpload(generation, transferID uint64, stage string
 	return worker.finalizeUploadTimer(&timer, generation, transferID, stage, action)
 }
 
+// nameFailedRequest prefixes a server status with the upload request it
+// answered. A gateway's generic SSH_FX_FAILURE carries no hint of which step
+// it refused, and the open, the writes and the commit fail for different
+// reasons. Local and cancellation errors already say what happened.
+func nameFailedRequest(stage string, err error) error {
+	var status *sftp.StatusError
+	if !errors.As(err, &status) {
+		return err
+	}
+	return fmt.Errorf("sftp %s: %w", stage, err)
+}
+
 func (worker *Worker) finalizeUploadTimer(shared **time.Timer, generation, transferID uint64, stage string, action func() error) error {
 	timeout := worker.finalizeTimeout
 	if timeout <= 0 {
@@ -3733,7 +3755,7 @@ func (worker *Worker) download(client Remote, next request, generation uint64) (
 		written, fallbackErr := worker.legacyDownload(client, next.remote, next.local, generation)
 		return boolInt(fallbackErr == nil), written, 0, fallbackErr
 	}
-	plan, totalBytes, err := scanRemote(advanced, next.remote, next.recursive)
+	plan, totalBytes, err := worker.scanRemote(advanced, next.remote, next.recursive, generation, next.id, true)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -3831,7 +3853,37 @@ type remotePlanItem struct {
 	link string
 }
 
-func scanRemote(client transferRemote, remotePath string, recursive bool) ([]remotePlanItem, int64, error) {
+func (worker *Worker) scanRemote(client transferRemote, remotePath string, recursive bool, generation, transferID uint64, latchSerial bool) ([]remotePlanItem, int64, error) {
+	// latchSerial says the server scanned is the one this worker's subsystem is
+	// connected to, so its serial latch applies and a failed concurrent scan
+	// sets it. A server-to-server copy scans the source over its own client,
+	// which says nothing about the latch of this worker's subsystem.
+	parallel := remoteScanParallel
+	if latchSerial && worker.isSerial(generation) {
+		parallel = 1
+	}
+	// Listing the adb or SCP backends runs a command per directory, so
+	// overlapping them multiplies processes instead of hiding latency.
+	if IsApproximate(client) {
+		parallel = 1
+	}
+	proceed := func() bool {
+		return worker.holdWhilePaused(generation, transferID)
+	}
+	plan, bytes, err := scanRemoteTree(client, remotePath, recursive, parallel, proceed)
+	if err != nil && parallel > 1 && isConcurrentSFTPFailure(err) && !worker.stopped(generation, transferID) {
+		plan, bytes, err = scanRemoteTree(client, remotePath, recursive, 1, proceed)
+		if err == nil && latchSerial {
+			worker.latchSerial(generation)
+		}
+	}
+	return plan, bytes, err
+}
+
+func scanRemoteTree(client transferRemote, remotePath string, recursive bool, parallel int, proceed func() bool) ([]remotePlanItem, int64, error) {
+	if proceed != nil && !proceed() {
+		return nil, 0, ErrCanceled
+	}
 	info, exists, err := remoteLstat(client, remotePath)
 	if err != nil {
 		return nil, 0, err
@@ -3843,6 +3895,9 @@ func scanRemote(client transferRemote, remotePath string, recursive bool) ([]rem
 		return nil, 0, fmt.Errorf("%w: %s", ErrSymbolicLink, remotePath)
 	}
 	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return nil, 0, fmt.Errorf("sftp: unsupported remote file type: %s", remotePath)
+		}
 		return []remotePlanItem{{remote: remotePath, relative: ".", mode: info.Mode(), modTime: info.ModTime(), size: info.Size()}}, info.Size(), nil
 	}
 	if !recursive {
@@ -3851,66 +3906,100 @@ func scanRemote(client transferRemote, remotePath string, recursive bool) ([]rem
 	root := path.Clean(remotePath)
 	plan := []remotePlanItem{{remote: root, relative: ".", mode: info.Mode(), directory: true}}
 	var bytes int64
-	var walk func(string, string, int) error
-	walk = func(current, relative string, depth int) error {
-		if depth > maxTransferDepth {
-			return fmt.Errorf("sftp: directory exceeds transfer depth %d", maxTransferDepth)
-		}
-		infos, err := client.ReadDir(current)
-		if err != nil {
-			return err
-		}
-		for _, child := range infos {
-			if child == nil {
-				continue
-			}
-			name := child.Name()
-			if !safeRemoteName(name) {
-				return fmt.Errorf("%w: %q", ErrPathTraversal, name)
-			}
-			if child.Mode()&os.ModeSymlink != 0 {
-				links, ok := client.(remoteLinkStore)
-				if !ok {
-					return fmt.Errorf("%w: %s", ErrSymbolicLink, path.Join(current, name))
-				}
-				childRemote, err := joinRemoteWithin(root, path.Join(relative, name))
-				if err != nil {
-					return err
-				}
-				target, err := links.ReadLink(childRemote)
-				if err != nil {
-					return err
-				}
-				plan = append(plan, remotePlanItem{remote: childRemote, relative: path.Join(relative, name), mode: child.Mode(), modTime: child.ModTime(), link: target})
-				if len(plan) > maxTransferItems {
-					return fmt.Errorf("sftp: directory exceeds %d transfer items", maxTransferItems)
-				}
-				continue
-			}
-			childRemote, err := joinRemoteWithin(root, path.Join(relative, name))
-			if err != nil {
-				return err
-			}
-			childRelative := path.Join(relative, name)
-			plan = append(plan, remotePlanItem{
-				remote: childRemote, relative: childRelative, mode: child.Mode(), modTime: child.ModTime(),
-				size: child.Size(), directory: child.IsDir(),
-			})
-			if len(plan) > maxTransferItems {
-				return fmt.Errorf("sftp: directory exceeds %d transfer items", maxTransferItems)
-			}
-			if child.IsDir() {
-				if err := walk(childRemote, childRelative, depth+1); err != nil {
-					return err
-				}
-			} else {
-				bytes += child.Size()
-			}
-		}
-		return nil
+	type scanDir struct {
+		remote   string
+		relative string
 	}
-	err = walk(root, "", 1)
-	return plan, bytes, err
+	level := []scanDir{{remote: root, relative: ""}}
+	batchSize := max(parallel, 1)
+	for depth := 1; len(level) > 0; depth++ {
+		if depth > maxTransferDepth {
+			return nil, 0, fmt.Errorf("sftp: directory exceeds transfer depth %d", maxTransferDepth)
+		}
+		var next []scanDir
+		for start := 0; start < len(level); start += batchSize {
+			if proceed != nil && !proceed() {
+				return nil, 0, ErrCanceled
+			}
+			batch := level[start:min(len(level), start+batchSize)]
+			infos := make([][]os.FileInfo, len(batch))
+			errs := make([]error, len(batch))
+			if len(batch) == 1 {
+				infos[0], errs[0] = client.ReadDir(batch[0].remote)
+			} else {
+				var group sync.WaitGroup
+				for index, dir := range batch {
+					group.Add(1)
+					go func(i int, current string) {
+						defer group.Done()
+						infos[i], errs[i] = client.ReadDir(current)
+					}(index, dir.remote)
+				}
+				group.Wait()
+			}
+			for index, dir := range batch {
+				if proceed != nil && !proceed() {
+					return nil, 0, ErrCanceled
+				}
+				if errs[index] != nil {
+					return nil, 0, errs[index]
+				}
+				for _, child := range infos[index] {
+					if child == nil {
+						continue
+					}
+					name := child.Name()
+					if !safeRemoteName(name) {
+						return nil, 0, fmt.Errorf("%w: %q", ErrPathTraversal, name)
+					}
+					if child.Mode()&os.ModeSymlink != 0 {
+						if proceed != nil && !proceed() {
+							return nil, 0, ErrCanceled
+						}
+						links, ok := client.(remoteLinkStore)
+						if !ok {
+							return nil, 0, fmt.Errorf("%w: %s", ErrSymbolicLink, path.Join(dir.remote, name))
+						}
+						childRemote, err := joinRemoteWithin(root, path.Join(dir.relative, name))
+						if err != nil {
+							return nil, 0, err
+						}
+						target, err := links.ReadLink(childRemote)
+						if err != nil {
+							return nil, 0, err
+						}
+						plan = append(plan, remotePlanItem{remote: childRemote, relative: path.Join(dir.relative, name), mode: child.Mode(), modTime: child.ModTime(), link: target})
+						if len(plan) > maxTransferItems {
+							return nil, 0, fmt.Errorf("sftp: directory exceeds %d transfer items", maxTransferItems)
+						}
+						continue
+					}
+					if !child.IsDir() && !child.Mode().IsRegular() {
+						return nil, 0, fmt.Errorf("sftp: unsupported remote file type: %s", path.Join(dir.remote, name))
+					}
+					childRemote, err := joinRemoteWithin(root, path.Join(dir.relative, name))
+					if err != nil {
+						return nil, 0, err
+					}
+					childRelative := path.Join(dir.relative, name)
+					plan = append(plan, remotePlanItem{
+						remote: childRemote, relative: childRelative, mode: child.Mode(), modTime: child.ModTime(),
+						size: child.Size(), directory: child.IsDir(),
+					})
+					if len(plan) > maxTransferItems {
+						return nil, 0, fmt.Errorf("sftp: directory exceeds %d transfer items", maxTransferItems)
+					}
+					if child.IsDir() {
+						next = append(next, scanDir{remote: childRemote, relative: childRelative})
+					} else {
+						bytes += child.Size()
+					}
+				}
+			}
+		}
+		level = next
+	}
+	return plan, bytes, nil
 }
 
 func (worker *Worker) legacyDownload(client Remote, remotePath, localPath string, generation uint64) (written int64, err error) {
@@ -4975,24 +5064,54 @@ func ensureLocalDirectory(localPath string, mode os.FileMode) (existing bool, in
 
 // commitRemote moves a finished upload's partial file onto its final name.
 // SFTP v3's rename refuses to replace an existing file; only the OpenSSH
-// posix-rename extension does. Replacing a destination on a server that does
-// not announce it therefore removes the old file first, as clients that stage
-// uploads through a partial name do. The completed partial stays on the server,
-// so a failed replace can be resumed instead of losing the upload.
+// posix-rename extension does, atomically. A server that does not announce it,
+// or announces it and then refuses (gateways that proxy it as a plain rename
+// do), gets the replacement through replaceRemoteAside, which never removes the
+// old file before the new one holds its name.
 func commitRemote(client transferRemote, partial, final string, finalExists bool) error {
 	if supportsPosixRename(client) {
-		if err := client.PosixRename(partial, final); err == nil {
+		err := client.PosixRename(partial, final)
+		if err == nil {
 			return nil
-		} else if finalExists {
-			return fmt.Errorf("sftp: atomic remote replacement is unavailable: %w", err)
+		}
+		if finalExists {
+			return replaceRemoteAside(client, partial, final, err)
 		}
 	}
 	if finalExists {
-		if err := client.Remove(final); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+		return replaceRemoteAside(client, partial, final, nil)
 	}
 	return client.Rename(partial, final)
+}
+
+// replaceRemoteAside replaces final with partial using only plain renames:
+// the old file moves to a hidden sibling, the partial takes its name, and the
+// sibling is removed. Whatever fails, one of the two names still holds the old
+// content: a failed second rename moves it back, and the completed partial
+// stays for a resume. Between the renames final briefly does not exist; that
+// is the cost of a server that cannot replace atomically. atomicErr is the
+// posix-rename refusal that led here, if any, kept for the error report.
+func replaceRemoteAside(client transferRemote, partial, final string, atomicErr error) error {
+	var nonce [4]byte
+	_, _ = rand.Read(nonce[:])
+	aside := path.Join(path.Dir(final), transferStageName(fmt.Sprintf("%s.%x", path.Base(final), nonce), ".old", false))
+	if err := client.Rename(final, aside); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// The destination went away since it was checked: nothing to keep.
+			return client.Rename(partial, final)
+		}
+		return errors.Join(atomicErr, fmt.Errorf("sftp: move existing file aside: %w", err))
+	}
+	if err := client.Rename(partial, final); err != nil {
+		if restoreErr := client.Rename(aside, final); restoreErr != nil {
+			return fmt.Errorf("sftp: replace %s: %w; the previous file is kept as %s: %v", final, err, aside, restoreErr)
+		}
+		return errors.Join(atomicErr, err)
+	}
+	// The new file is in place. A sibling the server will not delete is only
+	// clutter; the replacement itself succeeded.
+	_ = client.Remove(aside)
+	return nil
 }
 
 // supportsPosixRename reports whether the server announced the OpenSSH

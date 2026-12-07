@@ -53,6 +53,7 @@ const (
 	sftpDialogCreateDirectory
 	sftpDialogCreateFile
 	sftpDialogMove
+	sftpDialogPickFolder
 	sftpDialogDelete
 	sftpDialogDeleteForce
 	sftpDialogChmod
@@ -154,6 +155,9 @@ type sftpFolder struct {
 
 type sftpView struct {
 	conflictPrompt transferBatch
+	conflictAuto   map[uint64]transferAutoDecision
+	uploadBatchSeq uint64
+	uploadBatches  map[uint64]uploadBatchRef
 
 	detached  *sftpWindow // optional native dual-pane owner; transport/navigation stay per view
 	worker    *sftpclient.Worker
@@ -197,7 +201,7 @@ type sftpView struct {
 	followBase          string // the folder this panel showed when that report arrived
 	followPending       string // the folder that report's panel was already heading for
 	busy                bool
-	localBusy           bool // a local deletion is walking the disk; the server side stays usable
+	localBusy           bool // a local mutation or archive is using the disk
 	approximate         bool // the listing came from `ls` over SCP
 	operation           sftpclient.Operation
 	status              string
@@ -232,6 +236,7 @@ type sftpView struct {
 	dialogFirst         ui.Box
 	dialogSecond        ui.Box
 	dialogChmod         [9]ui.Box
+	picker              sftpFolderPicker
 	// chownFieldWidth is the width the ownership dialog's fields were laid out
 	// at, read after the layout that placed them, so its suggestion panel is as
 	// wide as the field it hangs from. fieldWidthDraw is the hook that reads it.
@@ -1878,11 +1883,15 @@ func (state *State) queuePickedSFTPUploads(view *sftpView, localPaths []string, 
 		return
 	}
 	var firstError string
+	var batch []uint64
 	for _, localPath := range localPaths {
 		if id := state.queueSFTPUpload(view, localPath, recursive); id == 0 && firstError == "" {
 			firstError = view.errorText
+		} else if id != 0 {
+			batch = append(batch, id)
 		}
 	}
+	view.recordUploadBatch(batch)
 	view.errorText = firstError
 }
 
@@ -2209,6 +2218,7 @@ func (state *State) closeSFTPDialog(view *sftpView) {
 	view.downloadConflictName = ""
 	view.downloadConflictCount = 0
 	view.dialogError = ""
+	state.closeSFTPFolderPicker(view)
 }
 
 // startSFTPDelete starts the removal the confirmation named. A local removal
@@ -2629,6 +2639,25 @@ func (state *State) dropSFTPDeletedRows(view *sftpView, folder *sftpFolder, name
 }
 
 func (state *State) clickSFTPDialog(view *sftpView, id gfx.ID) {
+	if view.dialog == sftpDialogPickFolder {
+		switch {
+		case id == hitSFTPDialogClose || id == hitSFTPDialogCancel:
+			state.cancelSFTPFolder(view)
+		case id == hitSFTPDialogSubmit:
+			state.chooseSFTPFolder(view)
+		case id == hitSFTPPickerUp:
+			state.navigateSFTPFolderPicker(view, path.Dir(view.picker.path))
+		default:
+			if index, ok := id.In(hitSFTPPickerCrumbs); ok && index < len(view.picker.crumbs) {
+				state.navigateSFTPFolderPicker(view, view.picker.crumbs[index].path)
+			}
+		}
+		return
+	}
+	if id == hitSFTPFolderBrowse && view.dialog == sftpDialogMove {
+		state.openSFTPFolderPicker(view)
+		return
+	}
 	if view.dialog == sftpDialogExtract && id == hitSFTPExtractDirect {
 		view.extractIntoCurrent = !view.extractIntoCurrent
 		view.dialogError = ""
@@ -2982,6 +3011,9 @@ func (state *State) submitSFTPDialog(view *sftpView) {
 	operation := sftpclient.Operation(0)
 	status := ""
 	switch view.dialog {
+	case sftpDialogPickFolder:
+		state.chooseSFTPFolder(view)
+		return
 	case sftpDialogBrowseCreateDirectory:
 		if view.detached != nil {
 			view.detached.createBrowseDirectory()
@@ -3194,6 +3226,10 @@ func (state *State) pumpSFTP(session *Session) {
 		}
 	}()
 	if view.worker == nil {
+		if view.dialog == sftpDialogPickFolder && view.picker.loading {
+			view.picker.loading = false
+			view.picker.err = state.messages.SFTPUnavailable
+		}
 		return
 	}
 	if !view.busy {
@@ -3217,6 +3253,9 @@ func (state *State) pumpSFTP(session *Session) {
 		case result, ok := <-view.worker.Results():
 			if !ok {
 				return
+			}
+			if state.acceptSFTPFolderPickerResult(view, result) {
+				continue
 			}
 			if result.Operation == sftpclient.OperationList && !result.Background && !result.FollowUp && result.ListID != 0 && result.ListID != view.navigation.id {
 				if result.Path == view.abandonedPath {
@@ -3276,7 +3315,9 @@ func (state *State) pumpSFTP(session *Session) {
 						view.status = state.messages.SFTPCanceled
 					} else if errors.Is(result.Err, sftpclient.ErrDestinationExists) {
 						state.refreshSFTPTransfers(view)
-						state.showTransferConflict(view)
+						if !state.applyPendingTransferConflicts(view, result.TransferID) {
+							state.showTransferConflict(view)
+						}
 					} else {
 						view.errorText = state.formatSFTPError(result.Err)
 					}
@@ -3302,6 +3343,7 @@ func (state *State) pumpSFTP(session *Session) {
 					view.status = fmt.Sprintf(state.messages.SFTPDownloadedFmt, formatBytes(result.Bytes), result.LocalPath)
 				}
 				state.refreshSFTPTransfers(view)
+				state.applyPendingTransferConflicts(view, 0)
 				continue
 			}
 			if result.Operation == sftpclient.OperationRemoveFile || result.Operation == sftpclient.OperationRemoveDirectory {
@@ -3797,6 +3839,9 @@ func (state *State) sftpKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 	}
 	view := session.files
 	if view.dialog != sftpDialogNone {
+		if result, handled := state.sftpFolderPickerKey(view, event); handled {
+			return result, true
+		}
 		switch event.Key {
 		case gfx.KeyEscape:
 			state.closeSFTPDialog(view)
