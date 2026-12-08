@@ -17,6 +17,15 @@ import (
 // spinnerStep is how long a spinner spoke stays lit.
 const spinnerStep = 125 * time.Millisecond
 
+func paintBusySpinner(canvas *gfx.Canvas, theme gfx.Theme, bounds gfx.Rect) {
+	var phase components.SpinnerPhase
+	if !canvas.ReduceMotion() {
+		phase = components.SpinnerPhase(canvas.Now() / spinnerStep)
+		canvas.RequestFrameIn(spinnerStep)
+	}
+	components.PaintSpinner(canvas, theme, bounds, phase)
+}
+
 // barTool is one icon button on the right of an active pane's bar.
 type barTool struct {
 	id       gfx.ID
@@ -60,15 +69,14 @@ func (state *State) paintTerminalPaneDetails(canvas *gfx.Canvas, session *Sessio
 	t := session.term
 	canvas.Clip(bounds)
 	defer canvas.Unclip()
+	defer state.paintADBStartupNotice(canvas, session, bounds)
 	switch {
 	case t.paintFinding:
 		state.paintFindBarSlots(canvas, session, t.paintFind)
 	case t.paintInSplit:
 		switch {
 		case session.busy:
-			phase := components.SpinnerPhase(canvas.Now() / spinnerStep)
-			components.PaintSpinner(canvas, state.Theme(), t.paintSpinner.Rect(), phase)
-			canvas.RequestFrameIn(spinnerStep)
+			paintBusySpinner(canvas, state.Theme(), t.paintSpinner.Rect())
 		case !t.paintInactive:
 			// Only the active pane declares the status-light slot. Calling Rect on
 			// the empty box used by an inactive pane would dereference nil.

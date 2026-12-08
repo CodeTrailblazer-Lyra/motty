@@ -253,6 +253,7 @@ var (
 	hitSettingsScrollbackPlus           = tree.ID(settingsHits, "settings-scrollback-plus")
 	hitSettingsCursorToggle             = tree.ID(settingsHits, "settings-cursor-blink")
 	hitSettingsAppearanceFollowTerminal = tree.ID(settingsHits, "appearance-follow-terminal")
+	hitSettingsAnimationsOff            = tree.ID(settingsHits, "animations-off")
 	hitSettingsCursorProgram            = tree.ID(settingsHits, "settings-cursor-program")
 	hitSettingsCopyOnSelect             = tree.ID(settingsHits, "settings-copy-on-select")
 	hitSettingsWordSeparators           = tree.ID(settingsHits, "settings-word-separators")
@@ -562,8 +563,13 @@ type State struct {
 	developmentImport developmentImport
 	stateFileOutcome  string // how the saved state was read at start, for diagnostics
 	sessions          []Session
-	tabOptions        []components.TabOption
-	workspaceTabs     []layoutcore.WorkspaceInfo
+	// pumpWindow is when the parse window every session of one Wake shares runs
+	// out, and pumpOpen that a Wake has opened it; see pumpBudget. A Wake that
+	// pumps several panes parses under one budget, not one per pane.
+	pumpWindow    time.Time
+	pumpOpen      bool
+	tabOptions    []components.TabOption
+	workspaceTabs []layoutcore.WorkspaceInfo
 	// workspacePaneTabLabels is the tab strip's labels, reused every frame.
 	workspacePaneTabLabels  []string
 	workspacePaneTabIndices []int
@@ -1128,6 +1134,7 @@ type State struct {
 	uiPal                    palette
 	theme                    gfx.Theme
 	appearanceFollowTerminal bool
+	animationsOff            bool
 	terminalScrollbarSize    scrollbarSize
 	// termPal is the terminal's own look: pal with the chosen color scheme and
 	// the highlight rules applied. termEpoch counts its rebuilds.
@@ -1184,6 +1191,7 @@ type State struct {
 	proxyForm    outboundProxyForm
 	agentSetting agentDescriptionCache
 	form         formDialog
+	hostBatch    hostBatchEditState
 	formSerial   uint32
 	// syncEpoch changes whenever the cloud service is replaced or cleared, so work
 	// that started against the old one can tell its result no longer belongs here.
@@ -1736,7 +1744,21 @@ func (state *State) setAppearance(appearance appearance) {
 	state.pal = state.resolveApplicationPalette(appearance)
 	state.theme = state.pal.theme()
 	state.rebuildTerminalLook()
+	state.invalidateContentWindows()
+}
+
+// invalidateContentWindows repaints every window this workbench opened beside
+// its own. They draw with its palette and read its language, and none of them
+// is painted by the main window's invalidator, so a change of look would
+// otherwise stay unseen in them until something else repainted them.
+func (state *State) invalidateContentWindows() {
 	state.invalidateRemoteToolsWindows()
+	for _, w := range state.sftpWindows {
+		if !w.closed && w.window != nil {
+			w.window.Invalidate()
+		}
+	}
+	state.fileWindows.invalidate()
 }
 
 // systemLogin is the account name SSH uses for a host that names none.
@@ -1841,6 +1863,14 @@ func (state *State) EditorFor(hit gfx.ID) *text.Editor {
 		}
 		if isDialogField(hit) {
 			return state.editor.field(fieldForDialogHit(hit))
+		}
+		if state.editor.showsStartFolders() && state.editor.startFoldersOpen {
+			switch hit {
+			case hitDialogLocalStartFolder:
+				return &state.editor.localStart
+			case hitDialogRemoteStartFolder:
+				return &state.editor.remoteStart
+			}
 		}
 		if hit == hitDialogAlgorithms && state.editor.protocol == protocolSSH && state.editor.algoMode == algoCustom {
 			return &state.editor.algorithms

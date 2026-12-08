@@ -187,6 +187,8 @@ func menuLabelOf(state *State, id gfx.ID) string {
 		return m.WorkspaceTemplateDelete
 	case hitToolbarDockTop:
 		return m.Toolbars.MoveTop
+	case hitToolbarDockTopLeft:
+		return m.Toolbars.MoveTopLeft
 	case hitToolbarDockSideTop:
 		return m.Toolbars.MoveSideTop
 	case hitToolbarDockSideBottom:
@@ -208,9 +210,9 @@ func menuLabelOf(state *State, id gfx.ID) string {
 	case hitTabMenuRename:
 		return m.MenuRenameTab
 	case hitTabMenuDuplicate:
-		return m.MenuDuplicateTab
+		return state.duplicateTabLabel()
 	case hitTabMenuDuplicateTerminal:
-		return m.MenuDuplicateTerminal
+		return state.duplicateTerminalLabel()
 	case hitTabMenuEditHost:
 		return m.EditHostTitle
 	case hitTabMenuNewWindow:
