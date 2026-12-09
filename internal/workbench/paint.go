@@ -204,7 +204,7 @@ func (state *State) Paint(canvas *gfx.Canvas, size gfx.Size) {
 	state.autosaveNotes(canvas)
 	state.syncNoteWindows()
 	state.workspaceCardRegions = state.workspaceCardRegions[:0]
-	state.pixelScale = canvas.PixelScale()
+	state.pixelScale, state.snapScale = canvas.PixelScale(), canvas.SnapScale()
 	state.titlebarLeading, state.titlebarTrailing = canvas.TitlebarInsets()
 	// Motty keeps one central click handler. The event pass of a click names its
 	// target here; the handler runs once this paint has returned, outside it,
@@ -701,6 +701,17 @@ func (state *State) WindowConfig(base app.Config) app.Config {
 				state.options.Invalidate()
 			}
 		}
+		if state.options.WindowBlur {
+			// Read on the window thread after each paint. The blur exists only
+			// where the desktop is already visible through the window.
+			config.WindowBlur = func() app.BlurStyle {
+				radius := 0
+				if state.desktopTransparency() > 0 && state.terminalBlur.Value > 0 {
+					radius = int(state.terminalBlur.Value)
+				}
+				return app.BlurStyle{Radius: radius, Dark: state.pal.dark}
+			}
+		}
 	}
 	state.configureTerminalMenuKeys(&config)
 	// The assistant owns the wheel over its own panel: its lists keep their
@@ -789,6 +800,9 @@ func (state *State) WindowConfig(base app.Config) app.Config {
 		resolved := input(context)
 		if context.ID == hitSettingsSSHDefaultUsername && resolved != nil && resolved.Editor != nil {
 			return state.sshDefaultUsernameInput(resolved)
+		}
+		if context.ID == hitSettingsContainerShellCommand && resolved != nil && resolved.Editor != nil {
+			return state.containerShellCommandInput(resolved)
 		}
 		return resolved
 	}
@@ -1433,36 +1447,66 @@ func (state *State) declareWorkspaceTab(c ui.C, workspace layoutcore.WorkspaceIn
 }
 
 // workspaceTabHint returns the hover tooltip and accessibility hint for a
-// workspace tab, combining lock status, directory path or desktop status
-// without dropping the tab's full name.
+// workspace tab: the connection number and the name the tab shows, followed by
+// the directory path or desktop status the tab itself cannot fit.
 func (state *State) workspaceTabHint(workspace layoutcore.WorkspaceInfo, label string) string {
+	session := state.tabSession(workspace)
 	hint := label
-	if workspace.Locked {
-		hint = state.messages.TabLockedHint
-	}
 	if directory := state.tabDirectory(workspace); directory != "" {
-		if hint != "" && workspace.Locked {
-			hint += "\n" + directory
-		} else {
-			hint = directory
-		}
+		hint = directory
+	}
+	// The number is the same session id the assistant's tools take, so a name
+	// shared by two connections is still unambiguous.
+	if session != nil {
+		hint = session.tabHoverIdentity(hint)
 	}
 	// A desktop keeps its size and protection in the status line under the
 	// picture, which the host may have hidden: the tab says it on hover instead,
-	// below the tab's full name.
-	if session := state.tabSession(workspace); session != nil && session.desk != nil {
+	// below the tab's identity.
+	if session != nil && session.desk != nil {
 		if strip := state.desktopStripLeft(session.desk, session); strip != "" {
-			switch {
-			case workspace.Locked && label != "" && hint != "":
-				hint += "\n" + label + "\n" + strip
-			case hint != "":
+			if hint != "" {
 				hint += "\n" + strip
-			default:
+			} else {
 				hint = strip
 			}
 		}
 	}
+	if workspace.Locked {
+		lockText := state.messages.TabLockedHint
+		if session != nil {
+			if session.tabLockedHintBase != hint || session.tabLockedHintText != lockText {
+				session.tabLockedHintBase, session.tabLockedHintText = hint, lockText
+				session.tabLockedHint = lockText
+				if hint != "" {
+					session.tabLockedHint = hint + "\n" + lockText
+				}
+			}
+			hint = session.tabLockedHint
+		} else if hint != "" {
+			hint += "\n" + lockText
+		} else {
+			hint = lockText
+		}
+	}
 	return hint
+}
+
+// tabHoverIdentity is the tab hint's "<session id>:<label>" first line. The
+// result is cached per session because a warm tab strip must not allocate,
+// while formatting the number and joining the label would allocate on every
+// frame. Empty label gives the number alone.
+func (session *Session) tabHoverIdentity(label string) string {
+	if session.tabHintID == session.ID && session.tabHintLabel == label && session.tabHint != "" {
+		return session.tabHint
+	}
+	session.tabHintID, session.tabHintLabel = session.ID, label
+	if label == "" {
+		session.tabHint = fmt.Sprint(session.ID)
+	} else {
+		session.tabHint = fmt.Sprint(session.ID) + ":" + label
+	}
+	return session.tabHint
 }
 
 // barButton declares a square icon button of the window bar. These buttons do not

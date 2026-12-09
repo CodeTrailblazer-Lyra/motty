@@ -258,6 +258,7 @@ type sftpView struct {
 	columnFitDivider      int
 	details               sftpDetails
 	extracting            bool
+	compression           *sftpCompression
 	archiveSequence       uint64
 	archiveDirectory      string
 	archiveResults        chan archiveResult
@@ -577,12 +578,12 @@ func (state *State) cancelSFTPOperation(view *sftpView) {
 		state.cancelSFTPDelete(view)
 		return
 	}
-	if view.operation == sftpclient.OperationList && !view.extracting {
+	if view.operation == sftpclient.OperationList && (!view.extracting || view.compression != nil) {
 		state.cancelSFTPNavigation(view)
 		view.status = state.messages.SFTPCanceled
 		return
 	}
-	if view.extracting && view.cancelExtract != nil {
+	if view.extracting && view.compression == nil && view.cancelExtract != nil {
 		view.cancelExtract()
 	} else {
 		clear(view.prefetching)
@@ -767,7 +768,7 @@ func (state *State) toggleSFTPSidebarSort(folder *sftpFolder, column int) {
 		folder.sortChosen = true
 	}
 	folder.sortRows(folder.sortOrder)
-	folder.scrollOffset = float32(folder.first) * sftpRowHeight
+	folder.resetSFTPListToTop()
 }
 
 func (state *State) sftpEditor(hit gfx.ID) *text.Editor {
@@ -2059,7 +2060,21 @@ func safeSFTPName(name string) bool {
 // queueRemoteCopies copies entries from source's folder sourceDir into dest's
 // folder targetDir without routing them through this computer's disk. The batch
 // is one transfer: one source subsystem and one card in the transfer center.
+// When the two servers can reach each other with the user's own agent, the
+// copy is handed to them entirely (see queueDirectCopies) and this computer
+// only watches; a copy that cannot run that way streams through it instead.
 func (state *State) queueRemoteCopies(dest *sftpView, source remoteCopySource, sourceDir, targetDir string, entries []sftpclient.Entry) (queued, rejected int) {
+	if state.queueDirectCopies(dest, source, sourceDir, targetDir, entries) {
+		return len(entries), 0
+	}
+	return state.queueStreamedCopies(dest, source, sourceDir, targetDir, entries)
+}
+
+// queueStreamedCopies is the relayed route: this computer reads from one
+// server and writes to the other, in memory, without touching either disk. A
+// failed server-run copy falls back straight into it, never into the direct
+// attempt again.
+func (state *State) queueStreamedCopies(dest *sftpView, source remoteCopySource, sourceDir, targetDir string, entries []sftpclient.Entry) (queued, rejected int) {
 	if dest == nil || dest.worker == nil || source.open == nil ||
 		sourceDir == "" || targetDir == "" || dest.busy {
 		return 0, len(entries)
@@ -2112,6 +2127,7 @@ func (state *State) queueRemoteCopies(dest *sftpView, source remoteCopySource, s
 // releaseRemoteCopySource lets go of the source view of a copy that settled.
 // A source window closed while the copy ran releases its connection now.
 func (state *State) releaseRemoteCopySource(dest *sftpView, id uint64) {
+	delete(state.directCopies, directCopyKey{dest, id})
 	origin, ok := dest.remoteCopies[id]
 	if !ok || origin.source == nil {
 		return
@@ -2147,6 +2163,12 @@ func (state *State) cancelRemoteCopiesFrom(view *sftpView) {
 }
 
 func (state *State) openSFTPDialog(view *sftpView, dialog sftpDialogKind) {
+	switch dialog {
+	case sftpDialogDelete, sftpDialogMove, sftpDialogChmod, sftpDialogChown:
+		if view.compressionProtectsSelection(view.local) {
+			return
+		}
+	}
 	if dialog == sftpDialogDelete && !view.local && view.deletingRemote() {
 		// A remote deletion is still running; the next one waits for it.
 		return
@@ -3123,6 +3145,10 @@ func (state *State) submitSFTPDialog(view *sftpView) {
 			view.dialogError = state.messages.SFTPErrMoveSame
 			return
 		}
+		if view.compression.blocksMove(false, view.path, view.dialogEntries, folder) {
+			view.dialogError = state.messages.Tools.CompressReserved
+			return
+		}
 		sources := make([]string, 0, len(view.dialogEntries))
 		for _, entry := range view.dialogEntries {
 			source := path.Join(view.path, entry.Name)
@@ -3235,9 +3261,8 @@ func (state *State) pumpSFTP(session *Session) {
 	state.pumpSFTPArchive(session, view)
 	state.pumpSFTPEditor(session, view)
 	defer func() {
-		// A list or transfer reply must not unlock the panel while an archive
-		// command is still using its captured source and destination.
-		if view.extracting {
+		// Extraction still owns the panel. Compression runs beside navigation.
+		if view.extracting && view.compression == nil {
 			view.busy = true
 		}
 	}()

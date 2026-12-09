@@ -619,6 +619,16 @@ func (w *sftpWindow) pointer(event gfx.PointerEvent) gfx.EventResult {
 	if result, handled := w.columnResizePointer(event); handled {
 		return result
 	}
+	if delta, ok := sftpHistoryButton(event); ok {
+		// The window is the file manager: its side buttons navigate the pane
+		// under the pointer, or the active pane when the press is elsewhere.
+		local, inPane := w.targetSide(event.Target)
+		if !inPane {
+			local = w.activeLocal
+		}
+		w.owner.navigateSFTPHistory(w.view, local, delta)
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
 	if w.drag.armed || w.drag.active {
 		w.drag.at = gfx.Point{X: event.X, Y: event.Y}
 		if (event.Kind == gfx.PointerDown || event.Kind == gfx.PointerUp) && event.Button != gfx.PointerButtonPrimary {
@@ -751,7 +761,10 @@ func (w *sftpWindow) click(id gfx.ID) {
 	}
 	if w.externalConflict != 0 {
 		if id == hitSFTPWindowExternalReplace {
-			w.owner.replaceOverConflict(w.externalConflict)
+			if problem := w.owner.replaceOverConflict(w.externalConflict); problem != "" {
+				w.owner.fileOpenNotice(w, w.owner.messages.Tools.ExtEditConflictTitle, problem, components.ToastWarning)
+				return
+			}
 			w.externalConflict = 0
 		}
 		if id == hitSFTPWindowExternalKeep {
@@ -796,7 +809,7 @@ func (w *sftpWindow) click(id gfx.ID) {
 			w.activeLocal, w.view.local = side == 0, side == 0
 			order := &w.ui.sort[side]
 			order.toggle(column)
-			w.sortFolder(side == 0)
+			w.sortFolderToTop(side == 0)
 			w.ui.offset[side] = 0
 			return
 		}

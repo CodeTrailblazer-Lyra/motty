@@ -52,6 +52,7 @@ type ToolsMessages struct {
 	HighlightTurnOnFmt           string
 	HighlightTurnOffFmt          string
 	HighlightHandleFmt           string
+	HighlightPresetPrompt        string
 	HighlightPresetURL           string
 	HighlightPresetError         string
 	HighlightPresetWarning       string
@@ -262,6 +263,10 @@ type ToolsMessages struct {
 	PaddingRoomy               string
 	LineHeightRow              string
 	GutterRow                  string
+	OutputLogTimeRow           string
+	OutputLogTimeDescription   string
+	OutputLogSeconds           string
+	OutputLogMilliseconds      string
 	GutterOff                  string
 	GutterNumbers              string
 	GutterTime                 string
@@ -344,11 +349,24 @@ type ToolsMessages struct {
 	PasteImageTooLarge      string
 	PasteConfirmRow         string
 	PasteConfirmDescription string
-	ContainerPreferBash     string
-	ContainerPreferBashHint string
 	PasswordHintRow         string
 	PasswordHintDescription string
 	CloseConfirmRow         string
+
+	// Container default shell setting and context menu custom command dialog.
+	ContainerShellRow               string
+	ContainerShellDescription       string
+	ContainerShellAuto              string
+	ContainerShellCustom            string
+	ContainerShellCustomRow         string
+	ContainerShellCustomDescription string
+	RemoteShellCustom               string
+	RemoteShellCustomTitle          string
+	RemoteShellCustomDescription    string
+	RemoteShellCustomField          string
+	RemoteShellCustomPlaceholder    string
+	RemoteShellCustomSubmit         string
+	RemoteShellCustomInvalid        string
 
 	// Closing a window that still has sessions.
 	CloseWindowConfirmRow string
@@ -709,6 +727,8 @@ type ToolsMessages struct {
 	CompressConfirm                 string
 	CompressErrorName               string
 	CompressRunningFmt              string
+	CompressProcessedFmt            string
+	CompressReserved                string
 	CompressDoneFmt                 string
 	CompressFailedTitle             string
 	CompressFailedFmt               string
@@ -764,6 +784,12 @@ type ToolsMessages struct {
 	LaunchPasswordWarning           string
 	LaunchFTPUnsupported            string
 	LaunchJMSUnsupportedFmt         string // protocol name
+	GeneralJMSHandler               string
+	GeneralJMSHandlerThisApp        string
+	GeneralJMSHandlerOther          string
+	GeneralJMSHandlerNone           string
+	GeneralJMSHandlerUnknown        string
+	GeneralJMSHandlerErrorFmt       string // error
 	LaunchConnect                   string
 	LaunchXshellFailedFmt           string // base name, error
 	LaunchXshellEmptyFmt            string // base name
@@ -1123,6 +1149,12 @@ type ToolsMessages struct {
 	RemoteColStatus                   string
 	RemoteColID                       string
 	RemoteColContainerMemory          string
+	RemoteColNetwork                  string
+	RemoteColHealth                   string
+	RemoteHealthHealthy               string
+	RemoteHealthUnhealthy             string
+	RemoteHealthStarting              string
+	RemoteHealthNone                  string
 	RemoteRefresh                     string
 	RemoteAutoRefresh                 string
 	RemoteAutoStart                   string
@@ -1285,6 +1317,7 @@ type ToolsMessages struct {
 	ExtEditConflictTitle              string
 	ExtEditConflictDescriptionFmt     string
 	ExtEditReplace                    string
+	ExtEditReplaceBusy                string
 	HostViewList                      string
 	HostViewGrid                      string
 	HostViewTree                      string
@@ -1456,6 +1489,8 @@ type ToolsMessages struct {
 	FilesDownloadAsk                     string
 	FilesReceiveQuiet                    string
 	FilesReceiveQuietDescription         string
+	FilesSZOverwrite                     string
+	FilesSZOverwriteDescription          string
 	FilesDownloadChooseFailed            string
 	FilesDownloadDirectoryInvalidFmt     string
 	FilesDownloadDirectorySavedFmt       string

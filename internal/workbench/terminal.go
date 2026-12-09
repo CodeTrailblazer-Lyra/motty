@@ -665,6 +665,7 @@ func (state *State) configureTerminal(session *Session) {
 	session.term.screen.SetPromptStart(func() {
 		if current, ok := state.sessionByIDPointer(sessionID); ok && current.term != nil {
 			t := current.term
+			t.injection.subshell = subshellInjection{}
 			t.login.notePromptStart(t)
 			// Without command reports a prompt that follows typing is the sign a
 			// command ran; one redrawn with nothing keyed is not.
@@ -683,6 +684,7 @@ func (state *State) configureTerminal(session *Session) {
 					t.sftpRefreshPending = true
 				}
 			}
+			t.recorder.Reset()
 			t.inputGuard.start()
 			t.promptVersion++
 			t.folderIntegrationSeen = true
@@ -739,6 +741,7 @@ func (state *State) configureTerminal(session *Session) {
 	session.term.screen.SetCommandFinished(func(code int) {
 		if current, ok := state.sessionByIDPointer(sessionID); ok {
 			if current.term != nil {
+				current.term.recorder.Reset()
 				current.term.execCommandEnded = true
 				if current.term.commandActive {
 					current.term.commandActive = false
@@ -781,6 +784,7 @@ func (state *State) configureTerminal(session *Session) {
 			t.execClearPrompt = ""
 			t.promptReturned = false
 			t.execInputSawText = false
+			t.recorder.Reset()
 			t.inputGuard.start()
 			t.promptReady, t.promptStarted = false, false
 			t.inputLine = false
@@ -803,6 +807,7 @@ func (t *terminal) resetFolderSync() {
 	t.adbPromptID = ""
 	t.login = loginCommand{}
 	t.injection = terminalInjection{}
+	t.recorder.Reset()
 	t.inputGuard = terminalInputGuard{}
 	t.suggestionPending = nil
 	t.pasteQueue = terminalPasteQueue{}
@@ -1044,6 +1049,14 @@ func (t *terminal) sendLogicalInput(p, logical []byte, drain, typing, unknown bo
 	if t.shell == nil || len(p) == 0 {
 		return false
 	}
+	if typing && t.injection.subshell.pending {
+		rowText := strings.TrimSpace(t.screen.RowText(t.screen.Cursor().Y))
+		if bytes.ContainsAny(p, "\x03\x04") || bytes.ContainsAny(logical, "\x03\x04") || !cmdhistory.PasswordPrompt(rowText) {
+			t.injection.subshell = subshellInjection{}
+		} else if bytes.ContainsAny(p, "\r\n") || bytes.ContainsAny(logical, "\r\n") {
+			t.injection.subshell.outputSeen = false
+		}
+	}
 	t.pauseInitialization()
 	if drain && t.takeOutput != nil {
 		t.takeOutput()
@@ -1068,7 +1081,8 @@ func (t *terminal) sendLogicalInput(p, logical []byte, drain, typing, unknown bo
 		feed = t.completionFeed()
 	}
 	if feed {
-		t.recorder.SetPromptOwned(t.inputGuard.active)
+		promptOwned := t.inputGuard.active || (t.promptStarted && t.inputLine && !t.commandActive && !t.screen.Modes().AltScreen)
+		t.recorder.SetPromptOwned(promptOwned)
 	}
 	if feed && unknown {
 		t.recorder.UnknownInput(cmdhistory.TermScreen{Term: t.screen}, t.recordingNow())
@@ -1144,6 +1158,7 @@ func (t *terminal) sendRawInput(p []byte) bool {
 	if t.shell == nil || len(p) == 0 || t.transferHoldsInput || t.injection.holding() {
 		return false
 	}
+	t.injection.subshell = subshellInjection{}
 	t.pauseInitialization()
 	t.selection.clear()
 	t.screen.ScrollToBottom()
@@ -1165,6 +1180,9 @@ func (t *terminal) sendSecret(p []byte) bool {
 	accepted := t.writeShellInput(p)
 	t.inputSent = t.inputSent || accepted
 	if accepted {
+		if t.injection.subshell.pending {
+			t.injection.subshell.outputSeen = false
+		}
 		t.noteShellInput(p)
 	}
 	return accepted
@@ -1854,9 +1872,13 @@ func (state *State) applyOutput(session *Session, data []byte, wasExec bool) {
 	t.lastShellOutput = state.now()
 	state.recordShellOutput(session, data)
 	state.appendTerminalOutputLog(t, data)
+	wasAlt := t.screen.Modes().AltScreen
 	beforeID, beforeVer := t.screen.LiveCursorStamp()
 	t.execPromptReadyChunk = false
 	t.writeRemote(data, state.now())
+	if t.screen.Modes().AltScreen != wasAlt {
+		t.recorder.Reset()
+	}
 	// Unrelated output (such as a window-title OSC or BEL) must never clear
 	// execInputPending or execPendingText while user input may still be
 	// unechoed. Only an observed line-content change (LiveCursorStamp) or a
@@ -1878,7 +1900,37 @@ func (state *State) applyOutput(session *Session, data []byte, wasExec bool) {
 	if t.injection.phase == injectionWaiting {
 		t.injection.lastOutput, t.injection.outputSeen = state.now(), true
 	}
+	if t.injection.subshell.pending {
+		t.injection.subshell.lastOutput, t.injection.subshell.outputSeen = state.now(), true
+	}
 	state.goLive(session)
+}
+
+// reconnectHint is the line under a session that has ended: how to come back,
+// and the key that closes the tab. Naming the close key here means the platform
+// shortcut is read off the screen instead of remembered. With no close shortcut
+// bound, only reconnecting is said.
+func (state *State) reconnectHint() string {
+	label := state.shortcuts.chords.Chord(shortcutCloseTab).Label()
+	if label == "" {
+		return state.messages.SessionReconnectHint
+	}
+	return fmt.Sprintf(state.messages.SessionReconnectHintFmt, label)
+}
+
+// endedHint is the line under a session that has ended. A command tab runs one
+// command on a borrowed connection and never dials again (canReconnect), so
+// offering Enter there would leave the key doing nothing: it says what the tab
+// can still be used for instead.
+func (state *State) endedHint(session *Session) string {
+	if session.containerCommand == "" {
+		return state.reconnectHint()
+	}
+	label := state.shortcuts.chords.Chord(shortcutCloseTab).Label()
+	if label == "" {
+		return state.messages.SessionCommandEndedHint
+	}
+	return fmt.Sprintf(state.messages.SessionCommandEndedHintFmt, label)
 }
 
 // shellEnded tells the screen the session is over and lets the connection go.
@@ -1942,7 +1994,7 @@ func (state *State) shellEnded(session *Session) {
 			line = fmt.Sprintf(m.SessionEndedStatusFmt, shellExit)
 		}
 		t.say(sgrMuted, line)
-		t.say(sgrMuted, m.SessionReconnectHint)
+		t.say(sgrMuted, state.endedHint(session))
 	}
 	session.tone = toneBusy
 	session.busy = false
@@ -3126,11 +3178,15 @@ func (state *State) terminalScroll(session *Session, event gfx.ScrollEvent) gfx.
 	// the terminal's font, the same change the primary+/- shortcuts make: Command
 	// on macOS, Control on Windows and Linux. It is keyed on keymap.Primary alone,
 	// so a bare Ctrl+wheel on macOS stays the system's own zoom gesture and Win+wheel
-	// on Windows stays the shell's, rather than this window stealing either.
+	// on Windows stays the shell's, rather than this window stealing either. The
+	// wheel is a second way to press those shortcuts, so a direction whose zoom
+	// shortcut the user has cleared no longer zooms: the event falls through and
+	// scrolls the terminal like a bare wheel, which is what someone holding the
+	// modifier to scroll expects.
 	if modes.Mouse != term.MouseOff && event.Target == session.term.controlID && event.Modifiers&gfx.ModifierShift == 0 {
 		return state.terminalMouseScroll(session, event)
 	}
-	if event.Modifiers&keymap.Primary != 0 && event.Modifiers&gfx.ModifierShift == 0 {
+	if event.Modifiers&keymap.Primary != 0 && event.Modifiers&gfx.ModifierShift == 0 && state.terminalWheelZoomAllowed(event.DeltaY) {
 		return state.terminalZoomScroll(session, event)
 	}
 	if modes.AltScreen {
@@ -3165,6 +3221,21 @@ func (state *State) terminalScroll(session *Session, event gfx.ScrollEvent) gfx.
 // terminalZoomTrackpadUnit is how far a precise (trackpad) primary+wheel gesture
 // must travel, in logical pixels, to change the terminal font size by one point.
 const terminalZoomTrackpadUnit = float32(60)
+
+// terminalWheelZoomAllowed reports whether a primary-modifier wheel in this
+// direction should resize the font. The wheel is a second way to press the
+// primary+/- zoom shortcuts, so a direction whose shortcut the user has cleared
+// no longer zooms; terminalScroll then lets the event scroll like a bare wheel.
+// Scrolling up (a negative delta) is zoom in, scrolling down is zoom out.
+func (state *State) terminalWheelZoomAllowed(deltaY float32) bool {
+	switch {
+	case deltaY < 0:
+		return state.shortcuts.chords.Chord(shortcutZoomIn).Valid()
+	case deltaY > 0:
+		return state.shortcuts.chords.Chord(shortcutZoomOut).Valid()
+	}
+	return false
+}
 
 // terminalZoomScroll turns a primary-modifier wheel into a font-size step, the
 // same change the primary+/- shortcuts make: applyZoom clamps it to the size

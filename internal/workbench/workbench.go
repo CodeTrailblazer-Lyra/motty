@@ -236,6 +236,7 @@ var (
 // Settings: its explicit choices.
 var (
 	hitTerminalTransparency             = tree.ID(settingsHits, "terminal-transparency")
+	hitTerminalBlur                     = tree.ID(settingsHits, "terminal-blur")
 	hitD3D11LowMemoryUploads            = tree.ID(settingsHits, "d3d11-low-memory-uploads")
 	hitTerminalLineHeight               = tree.ID(settingsHits, "terminal-line-height")
 	hitSettingsTextSizeDown             = tree.ID(settingsHits, "settings-text-size-down")
@@ -257,7 +258,7 @@ var (
 	hitSettingsCursorProgram            = tree.ID(settingsHits, "settings-cursor-program")
 	hitSettingsCopyOnSelect             = tree.ID(settingsHits, "settings-copy-on-select")
 	hitSettingsWordSeparators           = tree.ID(settingsHits, "settings-word-separators")
-	hitSettingsContainerBash            = tree.ID(settingsHits, "container-prefer-bash")
+	hitSettingsContainerShellCommand    = tree.ID(settingsHits, "settings-container-shell-command")
 	hitSettingsRightClickPaste          = tree.ID(settingsHits, "settings-right-click-paste")
 	hitSettingsInputClick               = tree.ID(settingsHits, "settings-input-click")
 	hitSettingsLigatures                = tree.ID(settingsHits, "settings-ligatures")
@@ -413,9 +414,10 @@ var (
 )
 
 var (
-	hitPaneDividerList  = tree.Sub(shellHits, tree.Name("pane-divider"))
-	hitPaneActivateList = tree.Sub(shellHits, tree.Name("pane-activate"))
-	hitPaneBarCloseList = tree.Sub(shellHits, tree.Name("pane-bar-close"))
+	hitPaneDividerList       = tree.Sub(shellHits, tree.Name("pane-divider"))
+	hitPaneActivateList      = tree.Sub(shellHits, tree.Name("pane-activate"))
+	hitPaneBarCloseList      = tree.Sub(shellHits, tree.Name("pane-bar-close"))
+	hitEmptyPaneBarCloseList = tree.Sub(shellHits, tree.Name("empty-pane-bar-close"))
 )
 
 const ()
@@ -582,6 +584,7 @@ type State struct {
 	horizontalTabWidth     int
 	tabDoubleClick         tabDoubleClickAction
 	tabNumbers             bool // each tab shows its place number next to the name
+	numberDuplicateTabs    bool
 	// hiddenNav is the set of page rows the sidebar leaves out. Hiding is the
 	// entry only: the page keeps its section, shortcuts and command entry.
 	hiddenNav navHidden
@@ -859,6 +862,9 @@ type State struct {
 	applicationThemeUI   applicationThemeControls
 	cornerStyle          cornerStyle
 	terminalTransparency ui.SliderState
+	// terminalBlur is the radius in points where the platform honors one, and
+	// an on/off value elsewhere: zero leaves the window unblurred.
+	terminalBlur ui.SliderState
 	// Viva reads the upload preference when it creates each window's renderer.
 	d3d11LowMemoryUploads bool
 	// playback is the recording being played, while its dialog is open.
@@ -1009,6 +1015,9 @@ type State struct {
 
 	sftpClearCompleted      bool
 	sftpTransferAutoOpenOff bool
+	// directCopies are the queued server-run copies that can still fall back
+	// to a streamed one, by the destination view and worker transfer id.
+	directCopies map[directCopyKey]func()
 	// filePreviewMB bounds what a document window loads, in megabytes. The Files
 	// settings choose it with a stepper that has no upper bound.
 	filePreviewMB   int
@@ -1029,7 +1038,8 @@ type State struct {
 	sftpFilesSettings       sftpFilesSettingsCache
 	sftpDownloadDirectory   string
 	sftpDownloadByHostDate  bool
-	terminalReceiveQuiet    bool           // terminal receives skip the offer dialog; needs a default download folder
+	terminalReceiveQuiet    bool // terminal receives skip the offer dialog; needs a default download folder
+	szOverwrite             bool
 	defaultEditor           ExternalEditor // hands remote folders to this computer's editor
 	customEditorPath        string
 	monitorRect             gfx.Rect
@@ -1166,17 +1176,20 @@ type State struct {
 	terminalPad   terminalPad
 	// terminalGutter is the per-line number/time strip; wallClock overrides the
 	// time source it stamps lines with.
-	terminalGutter terminalGutter
-	wallClock      func() int64
-	notifyOff      bool
+	terminalGutter     terminalGutter
+	wallClock          func() int64
+	outputLogTimestamp outputLogTimeFormat
+	notifyOff          bool
 	// pasteImageOff keeps a pasted clipboard image from being sent to a server.
 	pasteImageOff bool
 	// pasteConfirmOff skips the multi-line paste confirmation; see
 	// paste_review.go.
-	pasteConfirmOff     bool
-	pasteLineDelayMS    int
-	pasteLineDelayEdit  numberStepperEdit
-	containerPreferBash bool
+	pasteConfirmOff       bool
+	pasteLineDelayMS      int
+	pasteLineDelayEdit    numberStepperEdit
+	containerShellMode    containerShellMode
+	containerShellCommand string
+	containerShellField   ui.Field
 	// passwordHintOff disables the saved password picker at account prompts.
 	passwordHintOff bool
 	// closeConfirmOff skips the question before closing a session that still runs.
@@ -1201,7 +1214,17 @@ type State struct {
 	// trayIconOff hides the application's status-area icon, a choice of this
 	// computer's General settings. Unset keeps the icon up.
 	trayIconOff bool
-	sync        syncState
+	// jmsHandlerQueried records that the system's jms:// handler was read;
+	// jmsHandlerFailed that the platform could not answer, so no switch is shown;
+	// jmsHandlerThisApp and jmsHandlerTarget are what it answered.
+	jmsHandlerQueried bool
+	jmsHandlerFailed  bool
+	jmsHandlerThisApp bool
+	jmsHandlerTarget  string
+	// jmsHandlerPrevious is the handler jms:// used before Motty claimed it, so
+	// turning the General setting off can put it back. It is this computer's own.
+	jmsHandlerPrevious string
+	sync               syncState
 	// syncScope is what this computer lets cloud sync exchange. It belongs to
 	// this device, so two computers may sync different sets of content.
 	syncScope syncScope
@@ -1286,8 +1309,9 @@ type State struct {
 	// kept so a resize can work out how many rows and columns fit.
 	viewport gfx.Size
 	// pixelScale is the device pixels per logical pixel of the display, as the last
-	// paint saw it; zero before the first.
-	pixelScale float32
+	// paint saw it; zero before the first. snapScale is the explicit display scale
+	// Canvas.SnapScale reports (zero when no scale was set on the canvas).
+	pixelScale, snapScale float32
 	// titlebarLeading and titlebarTrailing are how much of the window bar the
 	// window buttons cover, as the last paint's canvas reported them: none in
 	// full screen.
@@ -1561,6 +1585,11 @@ func New(options Options) *State {
 			state.restoreWindowPlacement(applyWindowState(saved, window, state.windowID))
 		}
 		state.restoreWindowAppearance(saved)
+		// The system-wide show/hide hotkey is this device's own choice and is not
+		// what the lock protects: the window registers it as it opens, before the
+		// profile behind the lock can be read. Read it here with the placement
+		// and appearance so the OS holds the user's chord instead of the default.
+		state.restoreGlobalToggleShortcut(saved.GlobalToggleShortcut)
 		state.initAI()
 		state.stopAppearanceWatch = state.options.WatchSystemAppearance(state.systemAppearanceChanged)
 		state.validateInterfaceFont()
@@ -2037,6 +2066,12 @@ func (state *State) EditorFor(hit gfx.ID) *text.Editor {
 			return &state.history.search
 		}
 	case modalWorkspaceDraft:
+		if index, ok := hit.In(hitWorkspaceDraftPaneField); ok && index < len(state.workspaceDraft.order) {
+			key := state.workspaceDraft.order[index]
+			if _, copy := state.workspaceDraft.copyHosts[key]; copy {
+				return state.workspaceDraft.commandEditor(key)
+			}
+		}
 		if index, ok := hit.In(hitWorkspaceCommandField); ok {
 			for _, host := range state.workspaceHosts() {
 				if int(host.ID) == index && workspaceCommandHost(host) && state.workspaceDraft.selected[host.CatalogID] {
@@ -2611,6 +2646,8 @@ func (state *State) click(id gfx.ID, feedback bool) {
 		// it first, so closing the pane the user is not in leaves the keyboard
 		// where it was.
 		state.requestCloseSession(uint32(item(id)))
+	case id.Scope() == hitEmptyPaneBarCloseList:
+		state.closeEmptyPane(layoutcore.PaneID(item(id)))
 	case id.Scope() == hitPaneActivateList:
 		index := item(id)
 		state.refreshWorkspaceViews()
@@ -2814,11 +2851,39 @@ func (state *State) closeActivePane() {
 		state.requestCloseSession(uint32(pane.SessionID))
 		return
 	}
-	_, _ = state.deck.ClosePane(workspaceID, paneID)
+	state.closeEmptyPane(paneID)
+}
+
+// closeEmptyPane closes an empty split pane directly without moving focus away
+// when another pane holds the keyboard.
+func (state *State) closeEmptyPane(paneID layoutcore.PaneID) {
+	if !state.terminalPage() {
+		return
+	}
+	workspaceID := state.deck.ActiveWorkspace()
+	pane, ok := state.deck.Pane(workspaceID, paneID)
+	if !ok || pane.SessionID != 0 {
+		return
+	}
+	activeBefore := state.deck.ActivePane(workspaceID)
+	if _, err := state.deck.ClosePane(workspaceID, paneID); err != nil {
+		return
+	}
+	remaining := len(state.deck.Panes(workspaceID, nil))
+	if remaining < 2 {
+		state.setTabBroadcast(workspaceID, false)
+	}
+	if activeBefore != 0 && activeBefore != paneID {
+		_ = state.deck.ActivatePane(workspaceID, activeBefore)
+	}
 	state.syncActiveSession()
 	state.refreshWorkspaceViews()
 	state.fitWorkspaceTerminals(workspaceID)
 	state.fitSFTP(state.viewport)
+	state.rebuildTabOptions()
+	if activeBefore == paneID && remaining > 0 {
+		state.workspaceHeaderFocusPending = state.activePaneContentFocus()
+	}
 	state.save()
 }
 
@@ -3516,6 +3581,9 @@ func (state *State) pointer(event gfx.PointerEvent) gfx.EventResult {
 	if result, handled := state.sftpColumnPointer(event); handled {
 		return result
 	}
+	if result, handled := state.sftpHistoryPointer(event); handled {
+		return result
+	}
 	if result, handled := state.sftpRowPointer(event); handled {
 		return result
 	}
@@ -3959,7 +4027,7 @@ func (state *State) key(event gfx.KeyEvent) gfx.EventResult {
 	if state.modal == modalProxyProfile && event.Key == gfx.KeyEnter && !event.Repeat &&
 		(event.Target == hitProxyProfileName || event.Target == hitProxyProfileAddress || event.Target == hitProxyProfileUser ||
 			event.Target == hitProxyProfilePassword || event.Target == hitProxyProfileTarget) {
-		state.submitProxyProfile()
+		state.submitProxyProfile(false)
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 	if state.modal == modalHighlightRule && event.Key == gfx.KeyEnter && (event.Target == hitHighlightPattern || event.Target == hitHighlightName) && !event.Repeat {
@@ -4134,7 +4202,7 @@ func (state *State) createHostSession(host Host, address string) *Session {
 }
 
 func (state *State) createHostSessionWithConnection(host Host, address string, conn Connection, command string, relay *notifyRelay) *Session {
-	title := cleanSessionTitle(host.Label)
+	title := state.autoSessionTitle(host.Label)
 	workspaceID := state.pendingWorkspace
 	paneID := state.pendingPane
 	state.pendingWorkspace, state.pendingPane = 0, 0
@@ -4186,7 +4254,7 @@ func (state *State) createHostSessionWithConnection(host Host, address string, c
 // without dialing. Batch startup installs every structure first, then starts
 // the independent connections.
 func (state *State) bindWorkspaceSession(workspaceID layoutcore.WorkspaceID, paneID layoutcore.PaneID, host Host, address string) *Session {
-	title := cleanSessionTitle(host.Label)
+	title := state.autoSessionTitle(host.Label)
 	session := state.bindSessionToPane(workspaceID, paneID, host, address, title, nil, "", nil)
 	if session == nil {
 		return nil

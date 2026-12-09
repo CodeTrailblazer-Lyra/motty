@@ -111,7 +111,7 @@ func (state *State) paintAppLockPage(canvas *gfx.Canvas, size gfx.Size) {
 	if id, ok := canvas.ClickTarget(); ok {
 		canvas.AfterPaint(func() { state.clickAppLock(id) })
 	}
-	state.pixelScale = canvas.PixelScale()
+	state.pixelScale, state.snapScale = canvas.PixelScale(), canvas.SnapScale()
 	state.titlebarLeading, state.titlebarTrailing = canvas.TitlebarInsets()
 	canvas.Fill(gfx.Rect{Width: size.Width, Height: size.Height}, state.pal.workspace)
 	canvas.Fill(gfx.Rect{Width: size.Width, Height: windowBarHeight}, state.pal.shell)
@@ -426,8 +426,8 @@ func (state *State) appLockErrorText(err error) string {
 		return m.WrongPassword
 	case errors.Is(err, errLockCorrupt):
 		return m.Corrupt
-	case errors.Is(err, errLockPasswordTooShort):
-		return m.Minimum
+	case errors.Is(err, errLockPasswordEmpty):
+		return m.Required
 	case errors.Is(err, errLockPasswordTooLong):
 		return m.PasswordTooLong
 	case errors.Is(err, systemauth.ErrCanceled), errors.Is(err, context.Canceled):
