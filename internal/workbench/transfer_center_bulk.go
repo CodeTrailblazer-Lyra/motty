@@ -471,7 +471,13 @@ func (state *State) dispatchTransferBatch(batch transferBatch) {
 		if policy == sftpclient.ExistingFail {
 			policy = transferRetryPolicy(entry.snapshot)
 		}
-		if target.worker.Retry(target.id, policy) {
+		retriedNow := false
+		if entry.relay != nil {
+			retriedNow = state.retryDirectCopyThroughRelay(entry)
+		} else {
+			retriedNow = target.worker.Retry(target.id, policy)
+		}
+		if retriedNow {
 			retried = true
 			target.owner.errorText = ""
 			if target.owner.detached != nil && entry.snapshot.Operation == sftpclient.OperationDownload {

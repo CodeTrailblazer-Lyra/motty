@@ -153,7 +153,13 @@ func (state *State) applyPendingTransferConflicts(view *sftpView, transferID uin
 		}
 		if transferRetryEligible(entry, true) {
 			delete(view.conflictAuto, id)
-			if decision.worker.Retry(id, decision.policy) {
+			retriedNow := false
+			if entry.relay != nil {
+				retriedNow = state.retryDirectCopyThroughRelay(entry)
+			} else {
+				retriedNow = decision.worker.Retry(id, decision.policy)
+			}
+			if retriedNow {
 				retried = true
 				view.errorText = ""
 				if id == transferID {

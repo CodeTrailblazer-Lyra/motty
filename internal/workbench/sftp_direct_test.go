@@ -126,6 +126,11 @@ func twoRemoteViews(t *testing.T) (*State, *world, *Session, *sftpView, *Session
 	destSession, destRemote := secondServer(t, state, world)
 	destView := destSession.files
 	destView.local = false
+	// A server-run copy lends this computer's ssh-agent to the source server,
+	// which only a host that turned agent forwarding on may ask for. Opening
+	// the second server can move state.sessions, so set it on the session the
+	// panel belongs to now.
+	mustSession(t, state, sourceSession.ID).host.AgentForward = true
 	return state, world, sourceSession, sourceView, destSession, destView, sourceRemote, destRemote
 }
 
@@ -316,6 +321,171 @@ func TestSFTPDirectCopyRefusesAnExistingDestination(t *testing.T) {
 	if body != "old text" {
 		t.Fatalf("an existing destination file was written over: %q", body)
 	}
+}
+
+// AgentForward is the source host's own permission to reach this computer's
+// ssh-agent. Without it a server-run copy would hand that agent to every
+// command the source server can start, root included, so the copy must stay on
+// the relay and the server must never be asked to run anything.
+func TestSFTPDirectCopyNeedsAgentForwardingOnTheSource(t *testing.T) {
+	state, world, sourceSession, sourceView, destSession, destView, _, destRemote := twoRemoteViews(t)
+	trustDestination(t, state, "staging.example.com:22")
+	// state.sessions is a value slice, so the session this test was handed can
+	// be a copy; the gate reads the one the panel belongs to now.
+	mustSession(t, state, sourceSession.ID).host.AgentForward = false
+	runner := &directTestConn{fakeConn: world.conns[0]}
+	sourceView.transport.use(runner)
+
+	queued, rejected := state.queueRemoteCopies(destView, copySourceFromView(sourceView), "/home/test", "/home/test",
+		[]sftpclient.Entry{{Name: "notes.txt", Size: 11, Mode: 0o644}})
+	if queued != 1 || rejected != 0 {
+		t.Fatalf("queued %d rejected %d", queued, rejected)
+	}
+	waitSFTP(t, state, destSession, func(view *sftpView) bool {
+		return len(view.transfers) == 1 && view.transfers[0].State == sftpclient.TransferCompleted
+	})
+	if destView.transfers[0].Operation != sftpclient.OperationRemoteCopy {
+		t.Fatalf("operation = %v", destView.transfers[0].Operation)
+	}
+	runner.mu.Lock()
+	probe, stream := runner.probeCmd, runner.streamCmd
+	runner.mu.Unlock()
+	if probe != "" || stream != "" {
+		t.Fatalf("the source server was asked to run the copy: probe %q stream %q", probe, stream)
+	}
+	destRemote.mu.Lock()
+	body := string(destRemote.files["/home/test/notes.txt"])
+	destRemote.mu.Unlock()
+	if body != "hello world" {
+		t.Fatalf("relayed file = %q", body)
+	}
+}
+
+// rsync reports progress about once a second, so a failure can follow a file
+// that already landed while the snapshot still reads zero bytes. The relayed
+// copy must not be queued then: it would meet what the servers already wrote.
+func TestSFTPDirectCopyKeepsTheFailureWhenTheDestinationWasWritten(t *testing.T) {
+	state, world, _, sourceView, destSession, destView, _, destRemote := twoRemoteViews(t)
+	trustDestination(t, state, "staging.example.com:22")
+	runner := &directTestConn{fakeConn: world.conns[0]}
+	runner.streamOut = []string{directCopyStarted}
+	runner.streamErr = errors.New("Process exited with status 12")
+	sourceView.transport.use(runner)
+	// The attempt wrote the file before it failed, without printing progress.
+	destRemote.mu.Lock()
+	destRemote.entries["/home/test"] = []os.FileInfo{workbenchFileInfo{name: "notes.txt", size: 11, mode: 0o644, when: time.Unix(1_700_000_000, 0)}}
+	destRemote.files["/home/test/notes.txt"] = []byte("hello world")
+	destRemote.mu.Unlock()
+
+	queued, rejected := state.queueRemoteCopies(destView, copySourceFromView(sourceView), "/home/test", "/home/test",
+		[]sftpclient.Entry{{Name: "notes.txt", Size: 11, Mode: 0o644}})
+	if queued != 1 || rejected != 0 {
+		t.Fatalf("queued %d rejected %d", queued, rejected)
+	}
+	waitSFTP(t, state, destSession, func(view *sftpView) bool {
+		if len(state.directCopies) != 0 {
+			return false // the copy has not settled yet
+		}
+		for _, snapshot := range view.transfers {
+			if snapshot.Operation == sftpclient.OperationDirectCopy && snapshot.State == sftpclient.TransferFailed {
+				return true
+			}
+		}
+		return false
+	})
+	for _, snapshot := range destView.transfers {
+		if snapshot.Operation == sftpclient.OperationRemoteCopy {
+			t.Fatalf("a relayed copy was queued onto a written destination: %+v", snapshot)
+		}
+	}
+	if destView.status == state.messages.SFTPDirectFallback {
+		t.Fatalf("status claims a fallback that never ran: %q", destView.status)
+	}
+}
+
+// The same failure on a destination that holds none of the batch's names is
+// safe to relay: the servers provably wrote nothing.
+func TestSFTPDirectCopyFallsBackWhenTheDestinationIsUntouched(t *testing.T) {
+	state, world, _, sourceView, destSession, destView, _, destRemote := twoRemoteViews(t)
+	trustDestination(t, state, "staging.example.com:22")
+	runner := &directTestConn{fakeConn: world.conns[0]}
+	runner.streamOut = []string{directCopyStarted}
+	runner.streamErr = errors.New("Process exited with status 12")
+	sourceView.transport.use(runner)
+
+	queued, rejected := state.queueRemoteCopies(destView, copySourceFromView(sourceView), "/home/test", "/home/test",
+		[]sftpclient.Entry{{Name: "notes.txt", Size: 11, Mode: 0o644}})
+	if queued != 1 || rejected != 0 {
+		t.Fatalf("queued %d rejected %d", queued, rejected)
+	}
+	waitSFTP(t, state, destSession, func(view *sftpView) bool {
+		for _, snapshot := range view.transfers {
+			if snapshot.Operation == sftpclient.OperationRemoteCopy && snapshot.State == sftpclient.TransferCompleted {
+				return true
+			}
+		}
+		return false
+	})
+	destRemote.mu.Lock()
+	body := string(destRemote.files["/home/test/notes.txt"])
+	destRemote.mu.Unlock()
+	if body != "hello world" {
+		t.Fatalf("relayed file = %q", body)
+	}
+}
+
+// Retrying a settled server-run copy goes through the relay: the servers'
+// pre-check refuses the name the last attempt left on the destination, while
+// the relayed copy can resolve it per file.
+func TestSFTPDirectCopyRetriesThroughTheRelay(t *testing.T) {
+	state, world, _, sourceView, destSession, destView, _, destRemote := twoRemoteViews(t)
+	trustDestination(t, state, "staging.example.com:22")
+	runner := &directTestConn{fakeConn: world.conns[0]}
+	runner.streamOut = []string{directCopyStarted}
+	runner.streamErr = errors.New("Process exited with status 12")
+	sourceView.transport.use(runner)
+	destRemote.mu.Lock()
+	destRemote.entries["/home/test"] = []os.FileInfo{workbenchFileInfo{name: "notes.txt", size: 11, mode: 0o644, when: time.Unix(1_700_000_000, 0)}}
+	destRemote.files["/home/test/notes.txt"] = []byte("hello world")
+	destRemote.mu.Unlock()
+
+	queued, rejected := state.queueRemoteCopies(destView, copySourceFromView(sourceView), "/home/test", "/home/test",
+		[]sftpclient.Entry{{Name: "notes.txt", Size: 11, Mode: 0o644}})
+	if queued != 1 || rejected != 0 {
+		t.Fatalf("queued %d rejected %d", queued, rejected)
+	}
+	waitSFTP(t, state, destSession, func(view *sftpView) bool {
+		if len(state.directCopies) != 0 {
+			return false
+		}
+		for _, snapshot := range view.transfers {
+			if snapshot.Operation == sftpclient.OperationDirectCopy && snapshot.State == sftpclient.TransferFailed {
+				return true
+			}
+		}
+		return false
+	})
+	card := -1
+	for index := range state.transfers.entries {
+		entry := &state.transfers.entries[index]
+		if entry.owner == destView && entry.snapshot.Operation == sftpclient.OperationDirectCopy {
+			card = index
+		}
+	}
+	if card < 0 {
+		t.Fatal("the transfer center holds no card for the server-run copy")
+	}
+	if !state.clickTransferTask(hitTransfersRetry.At(state.transfers.entries[card].id), destView) {
+		t.Fatal("the retry click was not handled")
+	}
+	waitSFTP(t, state, destSession, func(view *sftpView) bool {
+		for _, snapshot := range view.transfers {
+			if snapshot.Operation == sftpclient.OperationRemoteCopy {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func TestParseRsyncProgress(t *testing.T) {

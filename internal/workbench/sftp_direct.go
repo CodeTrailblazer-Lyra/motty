@@ -6,12 +6,19 @@ import (
 	"fmt"
 	"net"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"motty/internal/sftpclient"
 	"motty/internal/sshconn"
 )
+
+// directCopyStarted is what the script prints once the pre-check has passed
+// and rsync is about to write; a failure after it may have left files on the
+// destination.
+const directCopyStarted = "motty-direct-copy-start"
 
 // directCopyRunner is the part of a connection a server-run copy needs:
 // commands whose session can reach this computer's ssh-agent, so the source
@@ -29,6 +36,31 @@ type directCopyKey struct {
 	id   uint64
 }
 
+// directFallback is what one queued server-run copy leaves behind: the relayed
+// copy that takes over when the servers cannot finish, and what the attempt
+// itself could have written.
+type directFallback struct {
+	queue   func()
+	outcome *directCopyOutcome
+}
+
+// directCopyOutcome records what a server-run copy could have written on the
+// destination. rsync reports progress about once a second, so a snapshot can
+// still read zero bytes after a small file has landed; the fallback may only
+// run on evidence, never on that reading.
+type directCopyOutcome struct {
+	// started is set once the script reaches rsync. A failure before that
+	// point provably wrote nothing.
+	started atomic.Bool
+	// landed is set when a failure after that point could not be shown to have
+	// left the destination untouched.
+	landed atomic.Bool
+	// untouched reports whether the destination still holds none of the
+	// batch's top-level names. It runs on the worker's goroutine, after the
+	// attempt failed, and answers false when it cannot tell.
+	untouched func() bool
+}
+
 // directCopier answers whether a view's server could run copies itself, and
 // which session represents it.
 func (state *State) directCopier(view *sftpView) (directCopyRunner, *Session, bool) {
@@ -36,7 +68,11 @@ func (state *State) directCopier(view *sftpView) (directCopyRunner, *Session, bo
 		return nil, nil, false
 	}
 	session, live := state.sftpSession(view)
-	if !live || session.host.Protocol != protocolSSH {
+	// AgentForward is this host's own permission to reach the local ssh-agent,
+	// the same switch an interactive shell is bound by (see terminal.go). A
+	// server-run copy lends that agent to every command the source server can
+	// start, root included, so a host that never granted it stays on the relay.
+	if !live || session.host.Protocol != protocolSSH || !session.host.AgentForward {
 		return nil, nil, false
 	}
 	runner, ok := view.transport.connection().(directCopyRunner)
@@ -109,19 +145,22 @@ func (state *State) queueDirectCopies(dest *sftpView, source remoteCopySource, s
 		return false
 	}
 	sources := make([]string, 0, len(entries))
+	names := make([]string, 0, len(entries))
 	recursive := false
 	for _, entry := range entries {
 		if entry.LinkBroken || !safeSFTPName(entry.Name) {
 			return false // let the streamed path report the broken item itself
 		}
 		sources = append(sources, path.Join(sourceDir, entry.Name))
+		names = append(names, entry.Name)
 		recursive = recursive || entry.IsDir()
 	}
 	sourceRoot := sources[0]
 	if len(sources) != 1 {
 		sourceRoot = sourceDir
 	}
-	plan := directCopyPlan{runner: runner, sources: sources, target: target, port: port, records: records}
+	outcome := &directCopyOutcome{untouched: func() bool { return destinationUntouched(dest, targetDir, names) }}
+	plan := &directCopyPlan{runner: runner, sources: sources, target: target, port: port, records: records, outcome: outcome}
 	id, ok := dest.worker.QueueDirectCopy(sftpclient.DirectCopyRequest{
 		SourceRoot: sourceRoot, Sources: sources, Destination: targetDir, Recursive: recursive,
 		Job: sftpclient.DirectJob{Run: func(ctx context.Context, report func(sftpclient.DirectProgress)) error {
@@ -137,10 +176,11 @@ func (state *State) queueDirectCopies(dest *sftpView, source remoteCopySource, s
 	dest.remoteCopies[id] = remoteCopyOrigin{server: source.server, address: source.address, source: source.view}
 	source.view.outgoingCopies = append(source.view.outgoingCopies, remoteCopyLink{state: state, dest: dest, id: id})
 	if state.directCopies == nil {
-		state.directCopies = make(map[directCopyKey]func())
+		state.directCopies = make(map[directCopyKey]directFallback)
 	}
-	state.directCopies[directCopyKey{dest, id}] = func() {
-		state.queueStreamedCopies(dest, source, sourceDir, targetDir, entries)
+	state.directCopies[directCopyKey{dest, id}] = directFallback{
+		queue:   func() { state.queueStreamedCopies(dest, source, sourceDir, targetDir, entries) },
+		outcome: outcome,
 	}
 	dest.status = fmt.Sprintf(state.messages.SFTPQueuedFmt, targetDir)
 	dest.errorText = ""
@@ -153,7 +193,10 @@ func (state *State) queueDirectCopies(dest *sftpView, source remoteCopySource, s
 // settleDirectCopy ends one server-run copy's bookkeeping. A copy that failed
 // before moving a byte left nothing behind on the destination, so it is queued
 // again through the streamed route and the panel says why; any other ending
-// just releases the fallback.
+// just releases the fallback. Whether anything was written comes from the
+// attempt, not from the snapshot: rsync reports progress about once a second,
+// so a snapshot that still reads zero can follow a small file that already
+// landed on the destination.
 func (state *State) settleDirectCopy(view *sftpView, snapshot sftpclient.TransferSnapshot) {
 	if snapshot.Operation != sftpclient.OperationDirectCopy {
 		return
@@ -164,10 +207,61 @@ func (state *State) settleDirectCopy(view *sftpView, snapshot sftpclient.Transfe
 		return
 	}
 	delete(state.directCopies, key)
-	if snapshot.State == sftpclient.TransferFailed && snapshot.BytesDone == 0 && snapshot.FilesDone == 0 {
-		fallback()
-		view.status = state.messages.SFTPDirectFallback
+	// A retry of this card must not go back to the servers: their pre-check
+	// refuses any top-level name the last attempt left on the destination,
+	// while the relayed copy resumes or resolves the clash per file.
+	if index, ok := state.transfers.byTask[transferKey{view, snapshot.ID}]; ok {
+		state.transfers.entries[index].relay = fallback.queue
 	}
+	if snapshot.State != sftpclient.TransferFailed || snapshot.BytesDone > 0 || snapshot.FilesDone > 0 {
+		return
+	}
+	if fallback.outcome != nil && fallback.outcome.landed.Load() {
+		return
+	}
+	fallback.queue()
+	view.status = state.messages.SFTPDirectFallback
+}
+
+// destinationUntouched reports whether the destination server still holds
+// none of names in dir. A read that cannot be made answers false: the relayed
+// copy must not be queued on a guess, because it would meet files the
+// server-run attempt already wrote.
+func destinationUntouched(view *sftpView, dir string, names []string) bool {
+	if view == nil || view.openFiles == nil {
+		return false
+	}
+	remote, err := view.openFiles()
+	if err != nil {
+		return false
+	}
+	defer remote.Close()
+	entries, err := remote.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, info := range entries {
+		if slices.Contains(names, info.Name()) {
+			return false
+		}
+	}
+	return true
+}
+
+// retryDirectCopyThroughRelay hands a settled server-run copy back to the
+// relayed route, which can resume what the servers already wrote, and drops
+// the direct card it replaces.
+func (state *State) retryDirectCopyThroughRelay(entry *transferEntry) bool {
+	if entry == nil || entry.owner == nil || entry.owner.worker == nil || entry.relay == nil {
+		return false
+	}
+	if !entry.owner.worker.ForgetTransfer(entry.snapshot.ID) {
+		return false
+	}
+	relay := entry.relay
+	entry.relay = nil
+	relay()
+	return true
 }
 
 // directCopyPlan is everything one queued server-run copy needs.
@@ -177,11 +271,12 @@ type directCopyPlan struct {
 	target  string
 	port    int
 	records string
+	outcome *directCopyOutcome
 }
 
 // run performs the copy on the source server and reports progress as rsync
 // delivers it.
-func (plan directCopyPlan) run(ctx context.Context, targetDir string, report func(sftpclient.DirectProgress)) error {
+func (plan *directCopyPlan) run(ctx context.Context, targetDir string, report func(sftpclient.DirectProgress)) error {
 	if !path.IsAbs(targetDir) {
 		// The existence checks below rely on every destination path starting
 		// with '/' so no quoted operand can read as an option.
@@ -237,12 +332,18 @@ motty_known_hosts=` + shellQuote(knownHosts) + `
 trap 'rm -f "$motty_known_hosts"' EXIT
 export LC_ALL=C
 ` + conflictProbe + ` || { rc=$?; if [ "$rc" -eq 1 ]; then echo motty-direct-exists; fi; exit "$rc"; }
+echo ` + directCopyStarted + `
 ` + command.String() + ` 2>&1 | tr '\r' '\n'
 exit ${PIPESTATUS[0]}`
 	conflict := false
 	if err := plan.runner.StreamCommandAgentForwarded(ctx, "bash "+shellQuote(script), 4096, func(line []byte) bool {
 		if strings.Contains(string(line), "motty-direct-exists") {
 			conflict = true
+		}
+		// From here on rsync is writing, and its progress lines cannot say
+		// whether a small file has already landed.
+		if plan.outcome != nil && strings.Contains(string(line), directCopyStarted) {
+			plan.outcome.started.Store(true)
 		}
 		if progress, ok := parseRsyncProgress(string(line)); ok {
 			report(progress)
@@ -254,6 +355,9 @@ exit ${PIPESTATUS[0]}`
 		}
 		if conflict {
 			return fmt.Errorf("direct copy: %w: the destination already holds one of these names", sftpclient.ErrDestinationExists)
+		}
+		if plan.outcome != nil && plan.outcome.started.Load() && plan.outcome.untouched != nil && !plan.outcome.untouched() {
+			plan.outcome.landed.Store(true)
 		}
 		return err
 	}

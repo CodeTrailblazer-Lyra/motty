@@ -111,6 +111,10 @@ type transferEntry struct {
 	removed                                           bool
 	conflict                                          bool
 	seen                                              uint64
+	// relay re-queues a settled server-run copy on the relayed route, which is
+	// the only way to retry one: the servers' pre-check refuses whatever the
+	// last attempt left on the destination.
+	relay func()
 }
 
 type transferKey struct {
@@ -1130,14 +1134,21 @@ func (state *State) clickTransferTask(id gfx.ID, view *sftpView) bool {
 			} else {
 				worker.Pause(snapshot.ID)
 			}
-		case hitTransfersRetry:
-			retrying = worker.Retry(snapshot.ID, transferRetryPolicy(snapshot))
-		case hitTransfersReplace:
-			retrying = worker.Retry(snapshot.ID, sftpclient.ExistingReplace)
-		case hitTransfersResume:
-			retrying = worker.Retry(snapshot.ID, sftpclient.ExistingResume)
-		case hitTransfersSkip:
-			retrying = worker.Retry(snapshot.ID, sftpclient.ExistingSkip)
+		case hitTransfersRetry, hitTransfersReplace, hitTransfersResume, hitTransfersSkip:
+			if entry.relay != nil {
+				retrying = state.retryDirectCopyThroughRelay(entry)
+				break
+			}
+			switch id.Scope() {
+			case hitTransfersRetry:
+				retrying = worker.Retry(snapshot.ID, transferRetryPolicy(snapshot))
+			case hitTransfersReplace:
+				retrying = worker.Retry(snapshot.ID, sftpclient.ExistingReplace)
+			case hitTransfersResume:
+				retrying = worker.Retry(snapshot.ID, sftpclient.ExistingResume)
+			case hitTransfersSkip:
+				retrying = worker.Retry(snapshot.ID, sftpclient.ExistingSkip)
+			}
 		default:
 			continue
 		}
