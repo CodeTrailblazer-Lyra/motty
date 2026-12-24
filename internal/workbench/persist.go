@@ -179,6 +179,7 @@ type savedState struct {
 	DesktopCommandCtrlOff        bool         `json:"desktop_command_ctrl_off,omitempty"`
 	TerminalWordSeparators       string       `json:"terminal_word_separators,omitempty"`
 	TerminalRightClickPaste      bool         `json:"terminal_right_click_paste,omitempty"`
+	TerminalMiddleClickPasteOff  bool         `json:"terminal_middle_click_paste_off,omitempty"`
 	TerminalCtrlVPasteOff        bool         `json:"terminal_ctrl_v_paste_off,omitempty"`
 	TabTitleMode                 tabTitleMode `json:"tab_title_mode,omitempty"`
 	TerminalTabTitle             bool         `json:"terminal_tab_title,omitempty"`
@@ -310,11 +311,12 @@ type savedState struct {
 	// CommandCompletionMode is the completion mode as one value: "off", "list"
 	// (automatic) or "inline". It is absent in a file written before the modes
 	// were named; the two booleans are then read instead.
-	CommandCompletionMode string             `json:"command_completion_mode,omitempty"`
-	NoteSidebars          *savedNoteSidebars `json:"note_sidebars,omitempty"`
-	NoteView              savedNoteView      `json:"notes_view,omitempty"`
-	Notes                 []savedNote        `json:"notes,omitempty"`
-	NoteFolders           []savedNoteFolder  `json:"note_folders,omitempty"`
+	CommandCompletionMode string               `json:"command_completion_mode,omitempty"`
+	NoteSidebars          *savedNoteSidebars   `json:"note_sidebars,omitempty"`
+	AssistantPanel        *savedAssistantPanel `json:"assistant_panel,omitempty"`
+	NoteView              savedNoteView        `json:"notes_view,omitempty"`
+	Notes                 []savedNote          `json:"notes,omitempty"`
+	NoteFolders           []savedNoteFolder    `json:"note_folders,omitempty"`
 	// AutoLog is opt-in, local to this installation and separate from the session journal.
 	AutoLog autoLogSettings `json:"auto_output_log,omitzero"`
 	// SessionLogsOff stops the local session journal. Unset means capture is on;
@@ -877,6 +879,7 @@ func (state *State) snapshot() savedState {
 		DesktopCommandCtrlOff:        state.desktopCommandCtrlOff,
 		TerminalWordSeparators:       state.terminalWordSeparators,
 		TerminalRightClickPaste:      state.terminalRightClickPaste,
+		TerminalMiddleClickPasteOff:  state.terminalMiddleClickPasteOff,
 		TerminalCtrlVPasteOff:        state.terminalCtrlVPasteOff,
 		TabTitleMode:                 state.tabTitleMode,
 		TerminalShowLatency:          state.terminalShowLatency,
@@ -996,6 +999,7 @@ func (state *State) snapshot() savedState {
 	state.saveProxyProfiles(&saved)
 	saved.NoteView = state.savedNotesView()
 	saved.NoteSidebars = state.savedNoteSidebars()
+	saved.AssistantPanel = state.savedAssistantPanel()
 	saved.Notes = append([]savedNote(nil), state.notes.list...)
 	saved.NoteFolders = append([]savedNoteFolder(nil), state.notes.folders...)
 	for index, entry := range state.snippets.list {
@@ -1415,6 +1419,7 @@ func (state *State) restore(saved savedState) {
 	state.restoreWorkspace(saved.Workspace)
 	state.restoreSFTPWorkspace(saved.SFTPWorkspace)
 	state.restoreNoteSidebars(saved.NoteSidebars, saved.NoteView.Panel)
+	state.restoreAssistantPanel(saved.AssistantPanel)
 	migratedPanels := state.migratePanelDocks(saved)
 	if state.mergedHosts || staleDefaults || migratedPanels || saved.Theme == "terminal" {
 		// What was folded into another host is still in the store, and so is the
@@ -1740,6 +1745,7 @@ func (state *State) restoreShared(saved savedState) {
 	state.terminalWordSeparators = saved.TerminalWordSeparators
 	state.terminalWordEditor = *text.NewEditor(saved.TerminalWordSeparators)
 	state.terminalRightClickPaste = saved.TerminalRightClickPaste
+	state.terminalMiddleClickPasteOff = saved.TerminalMiddleClickPasteOff
 	state.terminalCtrlVPasteOff = saved.TerminalCtrlVPasteOff
 	state.numberDuplicateTabs = saved.NumberDuplicateTabs
 	state.tabTitleMode = saved.TabTitleMode
