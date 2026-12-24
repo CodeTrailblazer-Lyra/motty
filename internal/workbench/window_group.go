@@ -30,6 +30,9 @@ type Group struct {
 	// system clipboard cannot name a server path, so the process keeps them.
 	remoteClip    sftpClipboard
 	clipboardHold desktopClipboardHold
+	// desktopPromise is the remote desktop file promise on the system
+	// clipboard, shared so another window's desktop can paste it.
+	desktopPromise desktopPromisedClipboard
 	// primaryOwner is the terminal that last claimed the process-wide selection.
 	primaryOwner terminalPrimaryOwner
 	// reportProgress is what the desktop is told about the work the windows are
@@ -396,9 +399,15 @@ func (state *State) detachWorkspace(id layoutcore.WorkspaceID) (*tabPayload, boo
 	if !ok {
 		return nil, false
 	}
-	// A transfer in progress owns that terminal's stream and cannot follow the tab.
 	for _, pane := range dto.Panes {
 		session, ok := state.sessionByIDPointer(uint32(pane.SessionID))
+		// The HTTP caller is still waiting for a handle in this window.
+		// Moving the tab would renumber the session before delivery.
+		if ok && session.mcpDuplicate != nil {
+			state.status = state.messages.Tools.TabMoveOpening
+			return nil, false
+		}
+		// A transfer in progress owns the stream and cannot follow the tab.
 		if ok && session.transferBusy() {
 			state.status = state.messages.Tools.TabMoveBusy
 			return nil, false
