@@ -1460,6 +1460,9 @@ func (t *terminal) deliverLogicalInput(input injectionInput, drain bool) bool {
 		accepted = t.writeShellInput(p)
 	}
 	if accepted {
+		if len(logical) == 1 && (logical[0] == '\r' || logical[0] == '\n' || logical[0] == 3) {
+			t.prediction.forgetInputStart()
+		}
 		if t.promptBlocks {
 			t.promptCommandInput(logical, typing && !unknown)
 		}
@@ -2716,7 +2719,7 @@ func (state *State) terminalChromeForSession(sessionID uint32) (terminalChrome, 
 	finding := !inactive && session.term != nil && session.term.find.open
 	inSplit := state.paneInSplit(sessionID)
 	var chrome terminalChrome
-	if session.HostID == localHostID || (session.hasServer() && session.host.System.IsLinux()) {
+	if session.HostID == localHostID || session.host.isLocalShell() || (session.hasServer() && session.host.System.IsLinux()) {
 		chrome.bottomRows = state.terminalBottomRows
 	}
 	// The margin is for the prompt, which only the main screen has. The
@@ -3899,6 +3902,12 @@ func (state *State) Scroll(event gfx.ScrollEvent) gfx.EventResult {
 	// any wheel left over inside the panel stays there instead of leaking to
 	// the desktop or terminal beside it.
 	if state.noteSidebarVisible() && pointInRect(event.X, event.Y, state.noteSidebarState().bounds) {
+		return gfx.EventResult{Handled: true}
+	}
+	// Docked Processes/Containers panels take scrollable wheels through the page;
+	// any leftover wheel over their header, toolbars, footer, or list bounds
+	// stays in the panel instead of leaking to the adjacent terminal.
+	if state.activeSection == sectionTerminal && state.dockedRemoteToolAtPoint(event.X, event.Y) != nil {
 		return gfx.EventResult{Handled: true}
 	}
 	if _, local, ok := state.decodePaneHit(event.Target); ok {

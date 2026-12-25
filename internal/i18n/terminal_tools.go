@@ -607,6 +607,7 @@ type ToolsMessages struct {
 	FTPPlaintext           string
 	ProtocolADB            string
 	ProtocolWeb            string
+	ProtocolLocal          string
 	ProtocolMosh           string
 	MoshHint               string
 	ErrMoshEncoding        string
@@ -851,6 +852,7 @@ type ToolsMessages struct {
 	LocalFiles                      string
 	SendToServer                    string
 	DownloadHere                    string
+	DownloadTo                      string
 	XYMenu                          string
 	XYTitle                         string
 	XYDescription                   string
