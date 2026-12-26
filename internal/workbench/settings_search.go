@@ -586,6 +586,7 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 	group(settingsTerminal, tools.BgGroup, tools.BgGroup, "")
 	row(settingsTerminal, tools.BgEnabled, "")
 	row(settingsTerminal, tools.BgRow, tools.BgRowNone)
+	row(settingsTerminal, tools.BgGlobal, "")
 	row(settingsTerminal, tools.BgHideApplication, tools.BgHideApplicationDescription)
 	row(settingsTerminal, tools.BgVisibility, "")
 	row(settingsTerminal, tools.BgBlur, "")
@@ -615,6 +616,7 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 	row(settingsTerminal, tools.TabTitleRow, tools.TabTitleDescription)
 	row(settingsTerminal, m.SettingsTabDoubleClick, "")
 	row(settingsTerminal, m.SettingsTabNumbers, "")
+	row(settingsTerminal, m.SettingsTabIPSuffix, "")
 	row(settingsTerminal, m.SettingsNumberDuplicateTabs, m.SettingsNumberDuplicateTabsDescription)
 	row(settingsTerminal, m.SettingsTabNumberKeys, m.SettingsTabNumberKeysDescription)
 	group(settingsTerminal, m.SettingsSecAlerts, m.SettingsSecAlerts, "")
@@ -627,7 +629,7 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 	row(settingsTerminal, tools.CopyCredentialConfirmRow, "")
 	group(settingsTerminal, m.SettingsSecLocal, m.SettingsSecLocal, "")
 	if localShellSettingVisible() {
-		row(settingsTerminal, m.SettingsLocalShell, m.SettingsLocalShellDescription)
+		rowSearch(settingsTerminal, m.SettingsLocalShell, m.SettingsLocalShellDescription, "WSL 自定义 Shell 自訂 Shell custom shell")
 		row(settingsTerminal, m.SettingsLocalStartupCommands, m.SettingsLocalStartupDescription)
 	}
 	row(settingsTerminal, m.SettingsLocalStart, m.SettingsLocalStartDescription)
@@ -719,7 +721,7 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 		state.messages.SettingsManage+" "+state.messages.ProxyProfiles.Add)
 	group(settingsConnection, m.SettingsSecSSH, m.SettingsSecSSH, "")
 	row(settingsConnection, m.SettingsSSHSavePasswordByDefault, "")
-	row(settingsConnection, m.SettingsSSHAcceptNewHostKeys, m.SettingsSSHAcceptNewHostKeysDescription+" accept-new known_hosts")
+	rowSearch(settingsConnection, m.SettingsSSHAcceptNewHostKeys, m.SettingsSSHAcceptNewHostKeysDescription, "StrictHostKeyChecking accept-new known_hosts")
 	// The agent row is found by the password managers whose keys it offers,
 	// which its label never names.
 	agentAlias := "1Password Bitwarden ssh-agent SSH_AUTH_SOCK"
@@ -911,7 +913,11 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 	group(settingsMCP, ai.MCPSecConnect, ai.MCPSecConnect, "")
 	// The two ways a client connects are the choice's options, and what they
 	// were called as sections still finds it.
-	rowSearch(settingsMCP, ai.MCPSecConnectVia, ai.MCPHTTPDescription+" "+ai.AgentsDescription, ai.MCPHTTPTitle+" "+ai.AgentsTitle+" stdio http mcp-serve")
+	stdioDescription := ai.AgentsDescription
+	if state.ai.cfg.mcpVia == mcpViaStdio {
+		stdioDescription = state.mcpViaDescription(mcpViaStdio)
+	}
+	rowSearch(settingsMCP, ai.MCPSecConnectVia, ai.MCPHTTPDescription+" "+stdioDescription, ai.MCPHTTPTitle+" "+ai.AgentsTitle+" stdio http mcp-serve")
 	// The command a client runs is asked for only when it starts the server.
 	if state.ai.cfg.mcpVia == mcpViaStdio {
 		rowSearch(settingsMCP, ai.AgentCommandPath, ai.AgentCommandPathDesc, "命令路径 command path mcp-serve")
@@ -984,6 +990,9 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 	if !updatesManagedByServer() {
 		row(settingsUpdates, tools.GeneralUpdateSource, tools.GeneralUpdateSourceDescription)
 		row(settingsUpdates, tools.GeneralUpdateStartup, tools.GeneralUpdateStartupDescription)
+		if state.supportsInPlaceUpdate() {
+			row(settingsUpdates, tools.GeneralUpdateAutoDownload, tools.GeneralUpdateAutoDownloadDescription)
+		}
 		row(settingsUpdates, tools.GeneralUpdate, tools.GeneralUpdateDescription)
 	}
 	group(settingsUpdates, tools.ChangelogTitle, tools.ChangelogTitle, "")
